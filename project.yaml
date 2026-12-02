@@ -1,7 +1,7 @@
 version: "2.0.0"
 project_id: "phytorag-tropical"
 # Título y revista provisionales; se confirman antes de redactar el manuscrito (ver issue #9).
-title: "PhytoRAG-Tropical: A Hybrid Retrieval-Augmented Generation Architecture with Deterministic Regulatory Guardrails for Zero-Hallucination Phytosanitary Dosage in Tropical Agriculture"
+title: "PhytoRAG-Tropical: Evaluating Hybrid Retrieval-Augmented Generation and Deterministic Guardrails for Phytosanitary Recommendations in Tropical Agriculture"
 target_venue: "Computers and Electronics in Agriculture"
 authors:
   - "Carlos Flores-Cortés"
@@ -9,11 +9,11 @@ authors:
   - "Sofía Renata Silva Méndez"
 
 thesis:
-  research_question: "¿Cuánto reducen la recuperación de fichas verificadas y los candados deterministas los errores de dosis y las recomendaciones fuera de etiqueta de un modelo de lenguaje, en consultas fitosanitarias de limón, mango y papaya?"
+  research_question: "¿Qué efecto tienen las fichas verificadas y los candados deterministas sobre los errores de dosis, las recomendaciones fuera de etiqueta y las abstenciones de un modelo de lenguaje en consultas fitosanitarias de limón, mango y papaya?"
   secondary_questions:
-    - "¿Qué aporta cada pieza por separado: la búsqueda semántica, la búsqueda léxica y los candados?"
+    - "¿Qué diferencias se observan entre la recuperación semántica, la híbrida y la híbrida con el conjunto de candados?"
     - "¿Sabe el sistema abstenerse cuando la respuesta no está en su corpus o la consulta parte de una premisa falsa?"
-  framing: "El aporte es un diseño donde el modelo no genera los campos regulados (registro, dosis, intervalo de seguridad): salen de la ficha verificada. Se mide cuánto falla un modelo cuando sí los genera (M1 a M3) y cuánto deja de fallar cuando no (M4)."
+  framing: "El aporte es un diseño donde los campos regulados de M4 salen de la ficha verificada. Se comparan errores y abstenciones entre M1 y M4; M3 frente a M4 mide el efecto conjunto de filtros y extracción desde la ficha, no de cada pieza por separado."
   key_contributions:
     - "Corpus de fichas fitosanitarias con evidencia por campo, trazabilidad por hash y aprobación humana."
     - "Banco de 100 consultas derivadas del corpus, en cinco tipos: con respuesta, cultivo no autorizado, régimen orgánico, sin respuesta y premisa falsa."
