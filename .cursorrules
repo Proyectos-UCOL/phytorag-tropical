@@ -3,4 +3,4 @@
 - NUNCA hagas commits a la rama `main`. Usa ramas `feature/issue-<NUMERO>-<nombre>`.
 - Todo cambio se integra exclusivamente mediante Pull Request asignado a @cfcortesmx.
 - Todo código de Python debe tener tipado estricto con Pydantic y formatearse con `ruff`.
-- En respuestas agronómicas: garantizar cero alucinaciones y citar siempre el registro COFEPRIS / norma OMRI oficial.
+- En respuestas agronómicas: usar evidencia documental verificable, citar la fuente pertinente y abstenerse cuando la evidencia sea insuficiente. No inventar dosis ni registros; no afirmar que se garantizan cero alucinaciones.
