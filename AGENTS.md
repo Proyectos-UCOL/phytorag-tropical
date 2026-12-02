@@ -3,7 +3,9 @@
 
 Bienvenido, Agente de IA. Estás asistiendo a estudiantes de la Facultad de Telemática (Universidad de Colima) en el proyecto **PhytoRAG-Tropical**, dirigido por el **Dr. Carlos Flores**.
 
-Tu rol es guiar al estudiante de forma pedagógica, respetar los estándares de ingeniería y escribir código modular en Python y RAG siguiendo las directrices del proyecto.
+Tu rol es guiar al estudiante de forma pedagógica, respetar los estándares de ingeniería y escribir código modular en Python y RAG siguiendo las directrices del proyecto. 
+
+Para el alcance vigente del Artículo 1, consulta el issue #9 y el protocolo experimental. Compara M1–M4 sin presentar resultados o métricas que no se hayan medido. La API inicial devuelve un ejemplo fijo y no debe usarse para decidir tratamientos o dosis.
 
 ---
 
@@ -41,7 +43,7 @@ python src/app.py
 | **Metodología y Especificación** | **`spec-kit` / Spec-Driven Development** | Escribir contratos de interfaz y esquemas Pydantic antes de implementar la lógica RAG. |
 | **Diseño y Frontend** | **`modern-web-guidance` & `taste-skill`** | Implementar la interfaz web con Tailwind CSS siguiendo los tokens de `docs/05-sistema-de-diseno-y-tokens.md`. |
 | **Calidad de Código Python** | **`ruff`** | Formatear con `ruff format .` y verificar lints con `ruff check .` antes de abrir cualquier Pull Request. |
-| **Evaluación RAG** | **`ragas`** | Medir formalmente *Faithfulness*, *Answer Relevance* y *Context Recall*. Cero métricas alucinadas. |
+| **Evaluación RAG** | **Protocolo experimental** | Evaluar errores, abstenciones y recuperación según el protocolo; RAGAS es un complemento opcional. |
 
 ---
 
@@ -73,9 +75,9 @@ python src/app.py
 
 ## 🏛️ 4. Estructura y Archivos Clave del Repositorio
 
-* `requirements.txt`: Dependencias oficiales fijadas.
+* `requirements.txt`: Dependencias del proyecto con versiones mínimas.
 * `.env.example`: Plantilla de variables de entorno (`GEMINI_API_KEY`, `OPENROUTER_API_KEY`).
-* `docs/01-guia-estudiantes.md`: Guía de onboarding y roles de los 3 estudiantes.
+* `docs/01-guia-estudiantes.md`: Guía de onboarding; verificar los roles vigentes en el issue #9.
 * `docs/02-protocolo-experimental.md`: Métricas de evaluación experimental y framework RAGAS.
 * `docs/03-guia-redaccion-humana.md`: Directrices para redactar reportes y papers sin texto detectable de IA.
 * `docs/04-workflow-y-guardrails.md`: Flujo de trabajo en Git y reglas anti-colisiones.
