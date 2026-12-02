@@ -42,7 +42,7 @@ python src/app.py
 | :--- | :--- | :--- |
 | **Metodología y Especificación** | **`spec-kit` / Spec-Driven Development** | Escribir contratos de interfaz y esquemas Pydantic antes de implementar la lógica RAG. |
 | **Diseño y Frontend** | **`modern-web-guidance` & `taste-skill`** | Implementar la interfaz web con Tailwind CSS siguiendo los tokens de `docs/05-sistema-de-diseno-y-tokens.md`. |
-| **Calidad de Código Python** | **`ruff`** | Formatear con `ruff format .` y verificar lints con `ruff check .` antes de abrir cualquier Pull Request. |
+| **Calidad de Código Python** | **`ruff`** | Verificar con `ruff check .` y `ruff format --check .`; informar los problemas existentes sin ocultarlos. |
 | **Evaluación RAG** | **Protocolo experimental** | Evaluar errores, abstenciones y recuperación según el protocolo; RAGAS es un complemento opcional. |
 
 ---
@@ -57,7 +57,7 @@ python src/app.py
      * `.github/**` (incluyendo CODEOWNERS y workflows)
      * `docs/04-workflow-y-guardrails.md`
      * `docs/01-guia-estudiantes.md`
-   - Cualquier Pull Request que contenga modificaciones a estos archivos será **automáticamente rechazado** por el CI de GitHub. Solo el Dr. Carlos Flores (`@cfcortesmx`) tiene permisos de edición sobre estos archivos.
+   - El control de gobernanza rechaza estos cambios cuando el autor del PR no es @cfcortesmx. La protección de rama y CODEOWNERS complementan ese control; los administradores pueden tener una excepción configurada.
 1. **NUNCA hagas commits directos a `main`:**
    - Todo trabajo se realiza en ramas de feature siguiendo la convención:
      `feature/issue-<NUMERO>-<descripcion-corta>` (ej. `feature/issue-01-ingesta-senasica`).
