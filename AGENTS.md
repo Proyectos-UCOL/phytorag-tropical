@@ -37,6 +37,7 @@ python src/app.py
 ---
 
 ## 🧩 2. Skills y Herramientas que el Agente debe Activar / Utilizar
+Las herramientas de la tabla son recomendaciones; verifica cuáles están disponibles en cada entorno antes de usarlas.
 
 | Área | Skill / Herramienta Recomendada | Propósito y Uso |
 | :--- | :--- | :--- |
