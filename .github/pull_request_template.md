@@ -1,16 +1,17 @@
 ## 📋 Descripción del Cambio
-<!-- Explica brevemente qué resuelve este Pull Request y qué issue cierra (ej. Closes #1) -->
+<!-- Explica brevemente qué cambia y por qué. -->
 
 ## 🎯 Issue Relacionado
-- Closes #
+- Relacionado con #
+<!-- Usa Closes # solo si este PR completa el issue. -->
 
 ## 🧪 Pruebas Realizadas
-- [ ] Linters pasados con éxito (`ruff check .` y `ruff format .`)
-- [ ] Pruebas locales ejecutadas y verificadas
-- [ ] Tipos explícitos con Pydantic validados
+<!-- Anota cada comando exacto y su resultado. Si no ejecutaste algo, explica por qué. -->
+- [ ] Pruebas ejecutadas y resultados documentados.
+- [ ] `ruff check .` y `ruff format --check .` verificados o problemas existentes documentados.
 
 ## 📸 Capturas / Evidencia (Si aplica)
-<!-- Agrega capturas de pantalla o logs de ejecución -->
+<!-- Incluye evidencia de fuentes, límites y abstención si el cambio afecta recomendaciones o corpus. -->
 
 ## 👤 Estudiante Responsable
-- Alumno(a): 
+- Alumno(a):
