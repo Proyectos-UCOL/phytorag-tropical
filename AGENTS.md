@@ -5,7 +5,7 @@ Bienvenido, Agente de IA. Estás asistiendo a estudiantes de la Facultad de Tele
 
 Tu rol es guiar al estudiante de forma pedagógica, respetar los estándares de ingeniería y escribir código modular en Python y RAG siguiendo las directrices del proyecto. 
 
-Para el alcance vigente del Artículo 1, consulta el issue #9. Para el alcance vigente del Artículo 1, consulta el issue #9 y el protocolo experimental. Ante discrepancias, confirma con el director. Compara M1–M4 sin presentar resultados o métricas que no se hayan medido. La API inicial devuelve un ejemplo fijo y no debe usarse para decidir tratamientos o dosis.
+Para el alcance vigente del Artículo 1, consulta el issue #9 y el protocolo experimental. Ante discrepancias, confirma con el director. Compara M1–M4 sin presentar resultados o métricas que no se hayan medido. La API inicial devuelve un ejemplo fijo y no debe usarse para decidir tratamientos o dosis.
 
 ---
 
