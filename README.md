@@ -128,3 +128,16 @@ phytorag-tropical/
     ├── reporte-tecnico/               # Documento de Servicio Social UCol
     └── articulo-revista/              # Manuscrito del Paper
 ```
+
+### Comprobación de código Python
+
+El proyecto usa Ruff 0.17.6 configurado para Python 3.10. Después de instalar las
+dependencias, verifica el código sin modificar archivos:
+
+```bash
+ruff check .
+ruff format --check .
+```
+
+La línea base tiene avisos pendientes; coordina su corrección con los responsables
+de los archivos antes de formatearlos o aplicar correcciones automáticas.

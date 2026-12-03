@@ -31,4 +31,4 @@ fastapi>=0.115.0
 uvicorn>=0.30.0
 
 # Linters y Calidad de Código
-ruff>=0.6.0
+ruff==0.17.6
