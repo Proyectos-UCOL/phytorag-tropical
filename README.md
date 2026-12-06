@@ -18,7 +18,9 @@ En la agricultura moderna de exportación y producción agroecológica (como el 
 
 Los modelos de lenguaje generalistas (LLMs comerciales como ChatGPT o Gemini sin RAG) presentan **alucinaciones críticas en dosificación numérica** y **contaminación regulatoria entre países**, recomendando con frecuencia productos cancelados, dosis tóxicas o químicos prohibidos para exportación u orgánicos.
 
-**`PhytoRAG-Tropical`** es un sistema de **Generación Aumentada por Recuperación (RAG Híbrido con Guardrails Deterministas)** que actúa como un **Consultor Agronómico Digital de Máxima Fidelidad**: responde solo con fichas verificadas y los campos regulados (registro, dosis e intervalo de seguridad) salen de la ficha, no del modelo.
+**`PhytoRAG-Tropical`** es un proyecto de **Generación Aumentada por Recuperación (RAG Híbrido con Guardrails Deterministas)**. Su diseño busca responder con fichas verificadas y obtener los campos regulados (registro, dosis e intervalo de seguridad) de la ficha, no del modelo. Su desempeño y sus límites deben comprobarse experimentalmente.
+
+**Estado de seguridad:** la API inicial contiene una respuesta fija de ejemplo y no está validada para recomendaciones agrícolas. No debe utilizarse para decidir tratamientos o dosis.
 
 ---
 
@@ -59,6 +61,8 @@ Se calculan sin otro modelo como juez, con intervalos de confianza por bootstrap
 
 La fidelidad con RAGAS queda como complemento opcional.
 
+La comparación prioritaria es M3 frente a M4, considerando tanto errores como abstenciones indebidas. Como M4 cambia varios componentes a la vez, se evaluará la viabilidad de una ablación adicional para separar el efecto de copiar campos desde la ficha. Las decisiones pendientes sobre respuestas alternativas y premisas falsas se documentan en el [protocolo](docs/02-protocolo-experimental.md) y se coordinarán antes de cerrar el banco.
+
 ### Fuera del Artículo 1
 
 El re-ranking, la comparación de modelos de embeddings, el régimen de exportación (LMR de EPA y USDA), la interfaz web y la validación con agrónomos o productores.
@@ -75,6 +79,10 @@ Plan, fechas y forma de trabajo: **[Issue #9](https://github.com/Proyectos-UCOL/
 | **RAG Architecture & Evaluation Lead** | **Sofía Renata Silva Méndez** ([`@SOFIARENASM`](https://github.com/SOFIARENASM)) | Motor RAG en Python (ChromaDB, BM25, API con FastAPI), arquitecturas M1 a M4 por configuración y corredor de evaluación. | [#2](https://github.com/Proyectos-UCOL/phytorag-tropical/issues/2) · [#8](https://github.com/Proyectos-UCOL/phytorag-tropical/issues/8) |
 
 **Criterio de evidencia del corpus:** una ficha se aprueba con la etiqueta publicada por el fabricante, la consulta de COFEPRIS que confirma el registro y la aprobación humana. Detalle en el [Issue #7](https://github.com/Proyectos-UCOL/phytorag-tropical/issues/7).
+
+### Contexto para colaboradores y agentes
+
+Antes de trabajar, consulta [AGENTS.md](AGENTS.md), la ruta del [issue #9](https://github.com/Proyectos-UCOL/phytorag-tropical/issues/9) y el [protocolo experimental](docs/02-protocolo-experimental.md). Las instrucciones generales de agentes describen también una visión más amplia del proyecto; para el alcance del Artículo 1 y las tareas vigentes, sigue las decisiones de los issues enlazados. Coordina los cambios con el responsable del issue y no incluyas instrucciones ni datos privados locales en el repositorio.
 
 ---
 
@@ -95,14 +103,14 @@ Plan, fechas y forma de trabajo: **[Issue #9](https://github.com/Proyectos-UCOL/
 ```text
 phytorag-tropical/
 ├── README.md                          # Este documento (Visión y arquitectura)
-├── requirements.txt                  # Dependencias oficiales fijadas
+├── requirements.txt                  # Dependencias y versiones mínimas
 ├── .env.example                      # Plantilla de variables (API Keys)
 ├── AGENTS.md                         # Instrucciones para agentes de IA (Cursor/ChatGPT)
 ├── .cursorrules                      # Guardrails de desarrollo
 ├── CLAUDE.md                         # Contexto y directrices de ingeniería
 ├── docs/
-│   ├── 01-guia-estudiantes.md         # Onboarding paso a paso para los 3 alumnos
-│   ├── 02-protocolo-experimental.md   # Metodología científica y métricas RAGAS
+│   ├── 01-guia-estudiantes.md         # Onboarding y reglas del proyecto
+│   ├── 02-protocolo-experimental.md   # Metodología científica del Artículo 1
 │   ├── 03-guia-redaccion-humana.md    # Guía para redacción académica sin clichés IA
 │   ├── 04-workflow-y-guardrails.md    # Reglas de Git y anti-colisiones
 │   └── 05-sistema-de-diseno-y-tokens.md # Tokens UI Tailwind para la interfaz
@@ -112,8 +120,8 @@ phytorag-tropical/
 │   └── vector_store/                 # Base de datos vectorial ChromaDB
 ├── src/
 │   ├── data_ingest.py                # Script de ingesta, chunking y metadatos
-│   ├── rag_engine.py                 # Motor RAG Híbrido (BM25 + Dense + Rerank)
-│   ├── eval_benchmark.py             # Framework de evaluación RAGAS y métricas
+│   ├── rag_engine.py                 # Motor RAG en desarrollo
+│   ├── eval_benchmark.py             # Evaluador experimental en desarrollo
 │   └── app.py                        # Servidor API FastAPI / Consultor
 ├── results/                          # Reportes estadísticos, tablas y gráficas
 └── deliverables/
