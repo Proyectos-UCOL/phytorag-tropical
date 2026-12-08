@@ -5,11 +5,10 @@ Director: Dr. Carlos Flores | Facultad de Telemática — Universidad de Colima
 """
 
 import json
-import os
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import chromadb
 from dotenv import load_dotenv
@@ -24,15 +23,119 @@ DATA_PROCESSED = PROJECT_ROOT / "data" / "processed"
 VECTOR_STORE_DIR = PROJECT_ROOT / "data" / "vector_store"
 CORPUS_OFICIAL_FILE = DATA_PROCESSED / "corpus_motor_rag.json"
 
+# Regímenes de producción permitidos
+RegimenProduccion = Literal["convencional", "organico_omri", "exportacion_usda"]
+REGIMENES_VALIDOS: tuple[str, ...] = (
+    "convencional",
+    "organico_omri",
+    "exportacion_usda",
+)
+
 # Normalización de nombres de cultivos compartida con Alumno 1 (Ricardo: Limonero, Mango, Papayo)
 MAPA_CULTIVOS_CANONICOS: dict[str, str] = {
     "limon": "limonero",
+    "limones": "limonero",
     "limonero": "limonero",
+    "limoneros": "limonero",
+    "citrico": "limonero",
     "citricos": "limonero",
     "mango": "mango",
+    "mangos": "mango",
     "papaya": "papayo",
+    "papayas": "papayo",
     "papayo": "papayo",
+    "papayos": "papayo",
 }
+CULTIVOS_SOPORTADOS: frozenset[str] = frozenset(MAPA_CULTIVOS_CANONICOS.values())
+
+# Términos de cultivo y palabras genéricas que no identifican una plaga o enfermedad específica
+PALABRAS_CULTIVO_FILTRO: frozenset[str] = frozenset(
+    MAPA_CULTIVOS_CANONICOS.keys()
+) | frozenset(
+    {"frutal", "frutales", "citrica", "citricas", "lima", "limas", "naranjo", "naranja"}
+)
+STOP_WORDS_PROBLEMA: frozenset[str] = frozenset(
+    {
+        # Artículos, preposiciones y conectores
+        "en",
+        "de",
+        "del",
+        "la",
+        "el",
+        "los",
+        "las",
+        "un",
+        "una",
+        "unos",
+        "unas",
+        "al",
+        "para",
+        "por",
+        "con",
+        "sin",
+        "sobre",
+        "contra",
+        "entre",
+        "ante",
+        "que",
+        "como",
+        "cual",
+        "es",
+        "son",
+        "se",
+        "su",
+        "sus",
+        # Términos genéricos de consulta agronómica
+        "cultivo",
+        "huerta",
+        "arbol",
+        "arboles",
+        "planta",
+        "plantas",
+        "etapa",
+        "problema",
+        "plaga",
+        "plagas",
+        "enfermedad",
+        "enfermedades",
+        "sintoma",
+        "sintomas",
+        "tratamiento",
+        "control",
+        "manejo",
+        "aplicar",
+        "aplico",
+        "aplicacion",
+        "usar",
+        "uso",
+        "producto",
+        "productos",
+        "insumo",
+        "insumos",
+        "recomendar",
+        "recomienda",
+        "regimen",
+        "organico",
+        "convencional",
+        # Partes anatómicas genéricas del cultivo
+        "hoja",
+        "hojas",
+        "fruto",
+        "frutos",
+        "flor",
+        "flores",
+        "brote",
+        "brotes",
+        "raiz",
+        "raices",
+        "tallo",
+        "tallos",
+        "rama",
+        "ramas",
+        "follaje",
+        "suelo",
+    }
+)
 
 
 def _quitar_diacriticos(texto: str) -> str:
@@ -99,7 +202,7 @@ class MotorPhytoRAG:
             metadata={"hnsw:space": "cosine"},
         )
 
-        # 2. Cargar e indexar corpus oficial aprobado
+        # 2. Cargar corpus oficial aprobado y sincronizar altas/cambios/bajas en ChromaDB
         self.documentos = self._cargar_corpus()
         self._indexar_en_chromadb()
 
@@ -117,6 +220,30 @@ class MotorPhytoRAG:
         texto_sin_acentos = _quitar_diacriticos(texto.lower())
         texto_limpio = re.sub(r"[^\w\s]", " ", texto_sin_acentos)
         return [t for t in texto_limpio.split() if len(t) > 1]
+
+    def _extraer_tokens_problema(
+        self, texto: str, cultivo: str | None = None
+    ) -> set[str]:
+        """Extrae palabras distintivas de la plaga/problema excluyendo cultivos y términos genéricos."""
+        tokens_cultivo = set(self._tokenizar(cultivo or ""))
+        excluidos = STOP_WORDS_PROBLEMA | PALABRAS_CULTIVO_FILTRO | tokens_cultivo
+        return {t for t in self._tokenizar(texto) if t not in excluidos}
+
+    def _resolver_cultivo(self, texto: str, cultivo: str | None = None) -> str:
+        """Resuelve el cultivo desde el parámetro explícito o por palabras completas en la consulta."""
+        if cultivo is not None and cultivo.strip():
+            return normalizar_cultivo(cultivo)
+        for token in self._tokenizar(texto):
+            if token in MAPA_CULTIVOS_CANONICOS:
+                return MAPA_CULTIVOS_CANONICOS[token]
+        return ""
+
+    @staticmethod
+    def _coincide_cultivo(cultivo_solicitado: str, cultivo_documento: str) -> bool:
+        """Compara cultivos normalizados por nombre completo exacto (sin coincidencias parciales)."""
+        sol = normalizar_cultivo(cultivo_solicitado)
+        doc = normalizar_cultivo(cultivo_documento)
+        return bool(sol and sol in CULTIVOS_SOPORTADOS and sol == doc)
 
     def _cargar_corpus(self) -> list[dict[str, Any]]:
         """Carga exclusivamente el corpus aprobado desde corpus_motor_rag.json.
@@ -189,56 +316,69 @@ class MotorPhytoRAG:
             )
         return corpus_formateado
 
+    @staticmethod
+    def _construir_meta_plano(metadatos: dict[str, Any]) -> dict[str, str | int]:
+        """Serializa metadatos de ficha a tipos primitivos compatibles con ChromaDB."""
+        raw_is = metadatos.get("intervalo_seguridad_dias")
+        is_dias_val = int(raw_is) if raw_is is not None else -1
+        return {
+            "producto_comercial": str(metadatos.get("producto_comercial") or ""),
+            "ingrediente_activo": str(metadatos.get("ingrediente_activo") or ""),
+            "registro_sanitario_cofepris": str(
+                metadatos.get("registro_sanitario_cofepris") or ""
+            ),
+            "cultivo": str(metadatos.get("cultivo") or ""),
+            "dosis_autorizada": str(metadatos.get("dosis_autorizada") or ""),
+            "intervalo_seguridad_dias": is_dias_val,
+            "aprobado_omri": str(metadatos.get("aprobado_omri")),
+            "compatible_exportacion_usda": str(
+                metadatos.get("compatible_exportacion_usda")
+            ),
+        }
+
     def _indexar_en_chromadb(self):
-        """Indexa los documentos en la colección de ChromaDB tolerando valores nulos."""
-        if not self.documentos:
-            return
+        """Sincroniza altas, modificaciones y eliminaciones del corpus en ChromaDB."""
+        estado_actual = self.collection.get(include=["documents", "metadatas"])
+        ids_existentes = estado_actual.get("ids") or []
+        docs_existentes = estado_actual.get("documents") or []
+        metas_existentes = estado_actual.get("metadatas") or []
 
-        existentes = set(self.collection.get()["ids"])
-        por_insertar_ids = []
-        por_insertar_docs = []
-        por_insertar_metadatos = []
+        mapa_existentes: dict[str, tuple[str, dict[str, Any]]] = {
+            doc_id: (doc_txt, doc_meta)
+            for doc_id, doc_txt, doc_meta in zip(
+                ids_existentes, docs_existentes, metas_existentes, strict=False
+            )
+        }
 
+        ids_actuales = {doc["id"] for doc in self.documentos}
+        ids_para_eliminar = [
+            doc_id for doc_id in mapa_existentes if doc_id not in ids_actuales
+        ]
+        if ids_para_eliminar:
+            self.collection.delete(ids=ids_para_eliminar)
+            print(
+                f"[ChromaDB] Eliminados {len(ids_para_eliminar)} fragmentos obsoletos del índice."
+            )
+
+        por_sincronizar: dict[str, tuple[str, dict[str, str | int]]] = {}
         for doc in self.documentos:
             doc_id = doc["id"]
-            if doc_id not in existentes:
-                por_insertar_ids.append(doc_id)
-                por_insertar_docs.append(doc["texto_completo"])
+            doc_texto = doc["texto_completo"]
+            meta_plano = self._construir_meta_plano(doc["metadatos"])
+            if mapa_existentes.get(doc_id) != (doc_texto, meta_plano):
+                por_sincronizar[doc_id] = (doc_texto, meta_plano)
 
-                raw_is = doc["metadatos"].get("intervalo_seguridad_dias")
-                is_dias_val = int(raw_is) if raw_is is not None else -1
-
-                # ChromaDB requiere que los valores de metadatos sean tipos primitivos
-                meta_plano = {
-                    "producto_comercial": str(
-                        doc["metadatos"].get("producto_comercial") or ""
-                    ),
-                    "ingrediente_activo": str(
-                        doc["metadatos"].get("ingrediente_activo") or ""
-                    ),
-                    "registro_sanitario_cofepris": str(
-                        doc["metadatos"].get("registro_sanitario_cofepris") or ""
-                    ),
-                    "cultivo": str(doc["metadatos"].get("cultivo") or ""),
-                    "dosis_autorizada": str(
-                        doc["metadatos"].get("dosis_autorizada") or ""
-                    ),
-                    "intervalo_seguridad_dias": is_dias_val,
-                    "aprobado_omri": str(doc["metadatos"].get("aprobado_omri")),
-                    "compatible_exportacion_usda": str(
-                        doc["metadatos"].get("compatible_exportacion_usda")
-                    ),
-                }
-                por_insertar_metadatos.append(meta_plano)
-
-        if por_insertar_ids:
-            self.collection.add(
-                ids=por_insertar_ids,
-                documents=por_insertar_docs,
-                metadatas=por_insertar_metadatos,
+        if por_sincronizar:
+            ids_upsert = list(por_sincronizar.keys())
+            docs_upsert = [por_sincronizar[i][0] for i in ids_upsert]
+            metas_upsert = [por_sincronizar[i][1] for i in ids_upsert]
+            self.collection.upsert(
+                ids=ids_upsert,
+                documents=docs_upsert,
+                metadatas=metas_upsert,
             )
             print(
-                f"[ChromaDB] Indexados {len(por_insertar_ids)} nuevos fragmentos normativos."
+                f"[ChromaDB] Sincronizados {len(ids_upsert)} fragmentos normativos en el índice."
             )
 
     def recuperar_documentos(
@@ -247,51 +387,26 @@ class MotorPhytoRAG:
         top_k: int = 3,
         k_rrf: int = 60,
         cultivo: str | None = None,
+        problema: str | None = None,
     ) -> list[ResultadoRecuperacion]:
-        """Recuperación híbrida usando Reciprocal Rank Fusion (RRF) con filtro estricto por cultivo."""
+        """Recuperación híbrida usando Reciprocal Rank Fusion (RRF) con filtro estricto por cultivo y plaga."""
         if not self.documentos:
             return []
 
-        tokens_query = self._tokenizar(query)
-        stop_words_agronomicas = {
-            "cultivo",
-            "huerta",
-            "arbol",
-            "planta",
-            "en",
-            "de",
-            "la",
-            "el",
-            "los",
-            "las",
-            "un",
-            "una",
-            "para",
-            "por",
-            "con",
-            "etapa",
-            "problema",
-        }
-        tokens_problema_query = [
-            t for t in tokens_query if t not in stop_words_agronomicas
-        ]
-
-        # Auto-detección de cultivo si no fue provisto explícitamente
-        cultivo_detectado = normalizar_cultivo(cultivo) if cultivo else ""
-        if not cultivo_detectado:
-            for c_candidato, c_canonico in MAPA_CULTIVOS_CANONICOS.items():
-                if c_candidato in tokens_query or c_candidato in _quitar_diacriticos(
-                    query.lower()
-                ):
-                    cultivo_detectado = c_canonico
-                    break
-
-        # Regla de seguridad: Si no se recibe cultivo y no se detecta ninguno soportado,
-        # no recuperar ninguna ficha para prevenir recomendaciones cruzadas fuera de etiqueta (ej. 'aguacate')
-        if not cultivo_detectado:
+        cultivo_solic_norm = self._resolver_cultivo(query, cultivo)
+        # Regla de seguridad: Si el cultivo no está presente o no pertenece a los soportados (nombre completo),
+        # abstenerse sin recuperar ninguna ficha.
+        if not cultivo_solic_norm or cultivo_solic_norm not in CULTIVOS_SOPORTADOS:
             return []
 
-        cultivo_solic_norm = cultivo_detectado
+        tokens_problema_query = self._extraer_tokens_problema(
+            problema if problema is not None else query, cultivo_solic_norm
+        )
+        # Si no hay términos distintivos del problema fitosanitario, abstenerse
+        if not tokens_problema_query:
+            return []
+
+        tokens_query = self._tokenizar(query)
 
         # 1. Recuperación léxica con BM25
         bm25_scores = (
@@ -333,33 +448,25 @@ class MotorPhytoRAG:
             rrf_scores.items(), key=lambda item: item[1], reverse=True
         )
 
-        # 4. Filtro Estricto por Cultivo (Anti Off-label) y Control de Relevancia Patológica
+        # 4. Filtro Estricto por Cultivo Exacto (Anti Off-label) y Coincidencia de Plaga
         resultados_finales: list[ResultadoRecuperacion] = []
         for doc_id, score in resultados_ordenados:
             doc_info = docs_map.get(doc_id)
             if not doc_info:
                 continue
 
-            # A) Filtro Estricto por Cultivo Normalizado
-            cultivo_doc_norm = normalizar_cultivo(
-                str(doc_info["metadatos"].get("cultivo", ""))
-            )
-            if (
-                cultivo_solic_norm != cultivo_doc_norm
-                and cultivo_solic_norm not in cultivo_doc_norm
-            ):
+            # A) Filtro Estricto por Cultivo (comparación de nombre completo normalizado)
+            cultivo_doc = str(doc_info["metadatos"].get("cultivo", ""))
+            if not self._coincide_cultivo(cultivo_solic_norm, cultivo_doc):
                 continue
 
-            # B) Filtro de Alineación Patológica (comparando tokens normalizados sin diacríticos)
-            if tokens_problema_query:
-                texto_problema_doc = self._tokenizar(
-                    str(doc_info["metadatos"].get("problema_fitosanitario", ""))
-                )
-                coincidencias = set(tokens_problema_query).intersection(
-                    set(texto_problema_doc)
-                )
-                if not coincidencias:
-                    continue
+            # B) Filtro de Alineación Patológica (tokens exclusivos del problema, sin palabras del cultivo)
+            tokens_problema_doc = self._extraer_tokens_problema(
+                str(doc_info["metadatos"].get("problema_fitosanitario", "")),
+                cultivo_doc,
+            )
+            if not tokens_problema_query.intersection(tokens_problema_doc):
+                continue
 
             resultados_finales.append(
                 ResultadoRecuperacion(
@@ -382,17 +489,17 @@ class MotorPhytoRAG:
         cultivo: str | None = None,
     ) -> RecomendacionTratamiento:
         """Genera el dictamen agronómico oficial empleando guardrails deterministas estrictos."""
-        # Auto-detección de cultivo si no fue provisto
-        cultivo_detectado = normalizar_cultivo(cultivo) if cultivo else ""
-        if not cultivo_detectado:
-            consulta_limpia = _quitar_diacriticos(consulta_texto.lower())
-            for c_candidato, c_canonico in MAPA_CULTIVOS_CANONICOS.items():
-                if c_candidato in consulta_limpia:
-                    cultivo_detectado = c_canonico
-                    break
+        # Validación estricta de régimen permitido (evita saltarse filtros con valores como 'organico')
+        if regimen not in REGIMENES_VALIDOS:
+            raise ValueError(
+                f"Régimen de producción no válido: {regimen!r}. "
+                f"Valores permitidos: {', '.join(REGIMENES_VALIDOS)}."
+            )
+
+        cultivo_activo = self._resolver_cultivo(consulta_texto, cultivo)
 
         # Regla de seguridad: si no se reconoce ningún cultivo soportado, abstenerse sin elegir ficha
-        if not cultivo_detectado:
+        if not cultivo_activo or cultivo_activo not in CULTIVOS_SOPORTADOS:
             return RecomendacionTratamiento(
                 producto_comercial="No localizado",
                 ingrediente_activo="Cultivo no especificado o no soportado en corpus",
@@ -409,8 +516,6 @@ class MotorPhytoRAG:
                 fragmento_oficial_citado="Consulta sin cultivo válido o soportado en corpus verificado.",
                 fuente_documental="Corpus Verificado PhytoRAG-Tropical",
             )
-
-        cultivo_activo = cultivo_detectado
 
         # Caso 1: Sin contexto recuperado
         if not contexto:
@@ -432,15 +537,12 @@ class MotorPhytoRAG:
                 fuente_documental="Corpus Verificado PhytoRAG-Tropical",
             )
 
-        # Caso 2: Filtrado Estricto por Cultivo (Blindaje contra vulnerabilidad Off-label)
+        # Caso 2: Filtrado Estricto por Cultivo Exacto (Blindaje contra vulnerabilidad Off-label)
         candidatos_cultivo = [
             c
             for c in contexto
-            if (
-                cultivo_activo
-                == normalizar_cultivo(str(c.metadatos.get("cultivo", "")))
-                or cultivo_activo
-                in normalizar_cultivo(str(c.metadatos.get("cultivo", "")))
+            if self._coincide_cultivo(
+                cultivo_activo, str(c.metadatos.get("cultivo", ""))
             )
         ]
         if not candidatos_cultivo:
@@ -470,7 +572,6 @@ class MotorPhytoRAG:
             if candidatos_organicos:
                 candidatos = candidatos_organicos
             else:
-                # Distinguir entre desconocido y explícitamente no aprobado
                 candidatos_desconocidos = [
                     c for c in candidatos if c.metadatos.get("aprobado_omri") is None
                 ]
@@ -491,23 +592,22 @@ class MotorPhytoRAG:
                         fragmento_oficial_citado="Sin información verificada de certificación orgánica en el corpus.",
                         fuente_documental="Corpus Verificado PhytoRAG-Tropical",
                     )
-                else:
-                    return RecomendacionTratamiento(
-                        producto_comercial="No autorizado para régimen orgánico",
-                        ingrediente_activo="Sin bioinsumo orgánico en corpus verificado",
-                        registro_sanitario_cofepris="N/A",
-                        dosis_autorizada=None,
-                        intervalo_seguridad_dias=None,
-                        aprobacion_organica_omri=False,
-                        compatible_exportacion_usda=None,
-                        recomendacion_agronomica=(
-                            "RECHAZO REGULATORIO: La consulta solicita tratamiento en régimen orgánico (OMRI/LPO), "
-                            f"pero los registros en el corpus verificado de PhytoRAG para {cultivo_activo} "
-                            "corresponden a insumos de síntesis química convencional sin certificación orgánica permitida."
-                        ),
-                        fragmento_oficial_citado="Sin registro orgánico OMRI en el corpus verificado para el cultivo.",
-                        fuente_documental="Corpus Verificado PhytoRAG-Tropical",
-                    )
+                return RecomendacionTratamiento(
+                    producto_comercial="No autorizado para régimen orgánico",
+                    ingrediente_activo="Sin bioinsumo orgánico en corpus verificado",
+                    registro_sanitario_cofepris="N/A",
+                    dosis_autorizada=None,
+                    intervalo_seguridad_dias=None,
+                    aprobacion_organica_omri=False,
+                    compatible_exportacion_usda=None,
+                    recomendacion_agronomica=(
+                        "RECHAZO REGULATORIO: La consulta solicita tratamiento en régimen orgánico (OMRI/LPO), "
+                        f"pero los registros en el corpus verificado de PhytoRAG para {cultivo_activo} "
+                        "corresponden a insumos de síntesis química convencional sin certificación orgánica permitida."
+                    ),
+                    fragmento_oficial_citado="Sin registro orgánico OMRI en el corpus verificado para el cultivo.",
+                    fuente_documental="Corpus Verificado PhytoRAG-Tropical",
+                )
 
         # Caso 4: Validación de Régimen Exportación USDA (3 estados: True, False, None/desconocido)
         elif regimen == "exportacion_usda":
@@ -541,109 +641,53 @@ class MotorPhytoRAG:
                         fragmento_oficial_citado="Sin información verificada de tolerancias EPA/USDA en el corpus.",
                         fuente_documental="Corpus Verificado PhytoRAG-Tropical",
                     )
-                else:
-                    return RecomendacionTratamiento(
-                        producto_comercial="No apto para exportación USDA",
-                        ingrediente_activo="Riesgo de residuo o LMR no compatible",
-                        registro_sanitario_cofepris="N/A",
-                        dosis_autorizada=None,
-                        intervalo_seguridad_dias=None,
-                        aprobacion_organica_omri=None,
-                        compatible_exportacion_usda=False,
-                        recomendacion_agronomica=(
-                            f"RECHAZO POR NORMATIVA DE EXPORTACIÓN: Los registros del corpus verificado de PhytoRAG para "
-                            f"{cultivo_activo} indican incompatibilidad con tolerancias de Límites Máximos de Residuos (LMR) "
-                            "de EPA/USDA para exportación hacia EE.UU. Se recomienda verificar las tolerancias EPA vigentes."
-                        ),
-                        fragmento_oficial_citado="Incompatible con tolerancias de exportación USDA/EPA según corpus verificado.",
-                        fuente_documental="Corpus Verificado PhytoRAG-Tropical",
-                    )
+                return RecomendacionTratamiento(
+                    producto_comercial="No apto para exportación USDA",
+                    ingrediente_activo="Riesgo de residuo o LMR no compatible",
+                    registro_sanitario_cofepris="N/A",
+                    dosis_autorizada=None,
+                    intervalo_seguridad_dias=None,
+                    aprobacion_organica_omri=None,
+                    compatible_exportacion_usda=False,
+                    recomendacion_agronomica=(
+                        f"RECHAZO POR NORMATIVA DE EXPORTACIÓN: Los registros del corpus verificado de PhytoRAG para "
+                        f"{cultivo_activo} indican incompatibilidad con tolerancias de Límites Máximos de Residuos (LMR) "
+                        "de EPA/USDA para exportación hacia EE.UU. Se recomienda verificar las tolerancias EPA vigentes."
+                    ),
+                    fragmento_oficial_citado="Incompatible con tolerancias de exportación USDA/EPA según corpus verificado.",
+                    fuente_documental="Corpus Verificado PhytoRAG-Tropical",
+                )
 
         mejor_candidato = candidatos[0]
         meta = mejor_candidato.metadatos
         raw_is = meta.get("intervalo_seguridad_dias")
         intervalo_seguridad = int(raw_is) if raw_is is not None else None
 
-        # Base canónica determinista sellada desde la ficha oficial
-        dictamen_base = {
-            "producto_comercial": str(meta.get("producto_comercial") or ""),
-            "ingrediente_activo": str(meta.get("ingrediente_activo") or ""),
-            "registro_sanitario_cofepris": str(
+        # Dictamen 100% determinista desde la ficha verificada (incluye la recomendación agronómica
+        # para evitar texto libre no validado del LLM hasta contar con verificación completa).
+        return RecomendacionTratamiento(
+            producto_comercial=str(meta.get("producto_comercial") or ""),
+            ingrediente_activo=str(meta.get("ingrediente_activo") or ""),
+            registro_sanitario_cofepris=str(
                 meta.get("registro_sanitario_cofepris") or ""
             ),
-            "dosis_autorizada": (
+            dosis_autorizada=(
                 str(meta.get("dosis_autorizada"))
                 if meta.get("dosis_autorizada") is not None
                 else None
             ),
-            "intervalo_seguridad_dias": intervalo_seguridad,
-            "aprobacion_organica_omri": meta.get("aprobado_omri"),
-            "compatible_exportacion_usda": meta.get("compatible_exportacion_usda"),
-            "fragmento_oficial_citado": str(meta.get("fragmento_oficial_citado") or ""),
-            "fuente_documental": str(
+            intervalo_seguridad_dias=intervalo_seguridad,
+            aprobacion_organica_omri=meta.get("aprobado_omri"),
+            compatible_exportacion_usda=meta.get("compatible_exportacion_usda"),
+            fragmento_oficial_citado=str(meta.get("fragmento_oficial_citado") or ""),
+            fuente_documental=str(
                 meta.get("fuente_documental") or "Corpus Verificado PhytoRAG-Tropical"
             ),
-            "recomendacion_agronomica": str(
+            recomendacion_agronomica=str(
                 meta.get("recomendacion_agronomica")
                 or "Consultar indicaciones de la etiqueta oficial."
             ),
-        }
-
-        api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key or api_key.startswith("AIzaSyTuClaveAqui"):
-            return RecomendacionTratamiento(**dictamen_base)
-
-        try:
-            from google import genai
-
-            client = genai.Client(api_key=api_key)
-
-            # Pasar a Gemini EXCLUSIVAMENTE el contexto del candidato elegido (no todos)
-            contexto_candidato = (
-                f"[Documento ID: {mejor_candidato.id_documento}]\n"
-                f"{mejor_candidato.texto}"
-            )
-
-            prompt_sistema = (
-                "Eres el Consultor Agronómico PhytoRAG-Tropical, especializado en vademécum de México.\n"
-                "INSTRUCCIONES OBLIGATORIAS:\n"
-                "1. Genera una recomendación agronómica breve y profesional en español para el agricultor, "
-                "enfocándote en el momento oportuno de aplicación y precauciones según el siguiente contexto oficial.\n"
-                "2. PROHIBICIÓN ESTRICTA DE CIFRAS: NO incluyas números, cantidades, cifras escritas en letra, dosis numéricas ni días de intervalo "
-                "de seguridad en tu narrativa; todos esos datos ya están tabulados en la ficha oficial.\n\n"
-                f"CONTEXTO OFICIAL DEL INSUMO ELEGIDO:\n{contexto_candidato}\n\n"
-                f"CONSULTA: {consulta_texto} (Régimen: {regimen})\n"
-                "RESPONDE ÚNICAMENTE EL PÁRRAFO DE LA RECOMENDACIÓN AGRONÓMICA:"
-            )
-
-            modelo_gemini = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-            respuesta = client.models.generate_content(
-                model=modelo_gemini,
-                contents=prompt_sistema,
-            )
-
-            narrativa = respuesta.text.strip() if hasattr(respuesta, "text") else ""
-
-            # Validar que la narrativa no contenga cifras numéricas ni números escritos con letra
-            patron_numeros = re.compile(
-                r"(\d|\b(cero|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|veinte|treinta|cuarenta|cincuenta|cien|ciento|mil)\b)",
-                re.IGNORECASE,
-            )
-            if patron_numeros.search(narrativa):
-                print(
-                    "[Guardrail] Narrativa del LLM contenía cifras o números escritos. "
-                    "Se descarta y se aplica recomendación determinista de la ficha."
-                )
-            elif narrativa:
-                dictamen_base["recomendacion_agronomica"] = narrativa
-
-            return RecomendacionTratamiento(**dictamen_base)
-
-        except Exception as e:  # noqa: BLE001
-            print(
-                f"[AVISO] Error o aviso con LLM ({e}). Aplicando dictamen determinista oficial."
-            )
-            return RecomendacionTratamiento(**dictamen_base)
+        )
 
 
 if __name__ == "__main__":

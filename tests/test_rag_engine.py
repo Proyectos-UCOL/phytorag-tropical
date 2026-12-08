@@ -1,18 +1,21 @@
 """Pruebas unitarias para el Motor RAG Híbrido (PhytoRAG-Tropical).
 
-Verifica los puntos requeridos por la auditoría técnica de Milestone 1 y revisión del 23-nov:
+Verifica los requerimientos de Milestone 1 y las revisiones técnicas del director:
 - Normalización y alineación de cultivos con Alumno 1 (Limonero, Mango, Papayo).
 - Carga exclusiva de corpus_motor_rag.json (omisión de archivos de cuarentena).
+- Sincronización completa de ChromaDB (altas, modificaciones y bajas al cambiar el corpus).
 - Comportamiento seguro ante corpus vacío o ausente.
-- Sin cultivo reconocido o soportado, el motor no recomienda ni elige ficha (ej. aguacate).
-- Comparación sin acentos ni diacríticos en BM25 y filtro de alineación patológica (psilido == psílido).
-- Mensajes de rechazo referencian estrictamente el corpus verificado de PhytoRAG y no catálogos externos.
+- Validación estricta de régimen ('convencional', 'organico_omri', 'exportacion_usda').
+- Filtro estricto por cultivo completo (sin coincidencias parciales como 'mang') y abstención sin cultivo válido.
+- Comprobación estricta de plaga separando términos del cultivo (ej. 'antracnosis en cítricos' no recupera 'psílido de los cítricos').
+- Comparación sin acentos ni diacríticos (psilido == psílido).
 - Tolerancia a valores nulos (intervalo de seguridad, dosis, certificaciones).
 - Manejo de 3 estados en regímenes orgánico y exportación (True, False, None/desconocido).
 - Salida estructurada tipada con Pydantic (RecomendacionTratamiento).
-- Guardrail contra cifras numéricas y números en letra en la narrativa del LLM.
+- Recomendación determinista directa desde la ficha sin texto libre del modelo.
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -20,11 +23,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from pydantic import ValidationError
+
 # Garantizar que la raíz del proyecto esté en sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.app import ConsultaFitosanitaria
 from src.rag_engine import (
     MotorPhytoRAG,
     RecomendacionTratamiento,
@@ -58,6 +64,35 @@ class TestMotorPhytoRAG(unittest.TestCase):
         self.assertEqual(normalizar_cultivo("papaya"), "papayo")
         self.assertEqual(normalizar_cultivo("Papayo"), "papayo")
         self.assertEqual(normalizar_cultivo(None), "")
+
+    def test_validar_regimen_rechaza_valores_invalidos(self):
+        """Valida que solo se acepten los regímenes definidos y se rechace p. ej. 'organico'."""
+        # 1. Validación en el esquema de entrada de la API (FastAPI/Pydantic)
+        consulta_valida = ConsultaFitosanitaria(
+            cultivo="Mango",
+            problema_o_sintoma="Trips",
+            regimen="organico_omri",
+        )
+        self.assertEqual(consulta_valida.regimen, "organico_omri")
+
+        with self.assertRaises(ValidationError):
+            ConsultaFitosanitaria(
+                cultivo="Mango",
+                problema_o_sintoma="Trips",
+                regimen="organico",
+            )
+
+        # 2. Validación directa en el motor para evitar saltar el filtro orgánico
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            motor = MotorPhytoRAG(
+                vector_db_path=Path(tmp_dir) / "chroma_regimen",
+                corpus_path=FIXTURES_PATH,
+            )
+            docs = motor.recuperar_documentos("Trips en mango", cultivo="mango")
+            with self.assertRaises(ValueError):
+                motor.generar_recomendacion(
+                    "Trips en mango", docs, regimen="organico", cultivo="mango"
+                )
 
     def test_corpus_vacio(self):
         """Valida que el motor arranque en limpio y sin fallar ante un corpus ausente o vacío."""
@@ -96,11 +131,9 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 corpus_path=FIXTURES_PATH,
             )
 
-            # 1. Recuperar sin cultivo reconocido devuelve lista vacía
             docs = motor.recuperar_documentos("antracnosis en aguacate")
             self.assertEqual(docs, [])
 
-            # 2. Generación sin cultivo reconocido retorna abstención segura sin elegir producto
             resultado = motor.generar_recomendacion("antracnosis en aguacate", docs)
             self.assertEqual(resultado.producto_comercial, "No localizado")
             self.assertIn(
@@ -112,6 +145,56 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 resultado.fuente_documental, "Corpus Verificado PhytoRAG-Tropical"
             )
 
+    def test_evitar_coincidencias_parciales_cultivo(self):
+        """Valida que un nombre parcial de cultivo (ej. 'mang') no coincida con 'mango'."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            motor = MotorPhytoRAG(
+                vector_db_path=Path(tmp_dir) / "chroma_partial",
+                corpus_path=FIXTURES_PATH,
+            )
+
+            # Con parámetro explícito parcial
+            docs_parcial = motor.recuperar_documentos("Trips en mang", cultivo="mang")
+            self.assertEqual(docs_parcial, [])
+
+            # Sin parámetro explícito (auto-detección)
+            docs_auto = motor.recuperar_documentos("Trips en mang")
+            self.assertEqual(docs_auto, [])
+
+            # Generación directa con cultivo parcial sobre fichas de mango reales
+            docs_mango = motor.recuperar_documentos("Trips en mango", cultivo="mango")
+            self.assertGreaterEqual(len(docs_mango), 1)
+            res_parcial = motor.generar_recomendacion(
+                "Trips en mang", docs_mango, cultivo="mang"
+            )
+            self.assertEqual(res_parcial.producto_comercial, "No localizado")
+            self.assertIn(
+                "No se identificó un cultivo válido o soportado",
+                res_parcial.recomendacion_agronomica,
+            )
+
+    def test_comprobar_plaga_sin_coincidencia_por_cultivo(self):
+        """Valida que 'antracnosis en cítricos' NO recupere la ficha de psílido aunque ambas digan 'cítricos'."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            motor = MotorPhytoRAG(
+                vector_db_path=Path(tmp_dir) / "chroma_pest_check",
+                corpus_path=FIXTURES_PATH,
+            )
+
+            docs = motor.recuperar_documentos("antracnosis en cítricos")
+            self.assertEqual(docs, [])
+
+            # Consulta solo con cultivo y sin plaga también debe abstenerse
+            docs_sin_plaga = motor.recuperar_documentos("tratamiento en limón")
+            self.assertEqual(docs_sin_plaga, [])
+
+            resultado = motor.generar_recomendacion("antracnosis en cítricos", docs)
+            self.assertEqual(resultado.producto_comercial, "No localizado")
+            self.assertIn(
+                "El corpus verificado de PhytoRAG no contiene registros",
+                resultado.recomendacion_agronomica,
+            )
+
     def test_comparacion_sin_acentos_diacriticos(self):
         """Valida que la recuperación funcione idéntica con o sin acentos (psílido == psilido)."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
@@ -121,9 +204,7 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 corpus_path=FIXTURES_PATH,
             )
 
-            # Consulta con acentos
             docs_con_acento = motor.recuperar_documentos("psílido en limón")
-            # Consulta sin acentos
             docs_sin_acento = motor.recuperar_documentos("psilido en limon")
 
             self.assertGreaterEqual(len(docs_con_acento), 1)
@@ -177,6 +258,104 @@ class TestMotorPhytoRAG(unittest.TestCase):
             self.assertEqual(len(motor.documentos), 1)
             self.assertEqual(motor.documentos[0]["id"], "APROBADO-01")
 
+    def test_sincronizacion_chromadb_al_cambiar_corpus(self):
+        """Verifica que al modificar o eliminar fichas y reiniciar el motor, ChromaDB se sincronice."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            db_dir = tmp_path / "chroma_sync"
+            corpus_file = tmp_path / "corpus_motor_rag.json"
+
+            # 1. Corpus inicial con 2 fichas (SYNC-01 y SYNC-02)
+            corpus_v1 = [
+                {
+                    "id": "SYNC-01",
+                    "producto_comercial": "Producto Inicial",
+                    "ingrediente_activo": "Azufre",
+                    "registro_sanitario_cofepris": "RSCO-SYNC-01",
+                    "cultivo": "Mango",
+                    "problema_fitosanitario": "Cenicilla",
+                    "dosis_autorizada": "2.0 kg/ha",
+                    "intervalo_seguridad_dias": 0,
+                    "aprobado_omri": True,
+                    "compatible_exportacion_usda": None,
+                },
+                {
+                    "id": "SYNC-02",
+                    "producto_comercial": "Producto Obsoleto",
+                    "ingrediente_activo": "Cobre",
+                    "registro_sanitario_cofepris": "RSCO-SYNC-02",
+                    "cultivo": "Limonero",
+                    "problema_fitosanitario": "Cancro bacteriano",
+                    "dosis_autorizada": "1.5 kg/ha",
+                    "intervalo_seguridad_dias": 0,
+                    "aprobado_omri": True,
+                    "compatible_exportacion_usda": None,
+                },
+            ]
+            corpus_file.write_text(json.dumps(corpus_v1), encoding="utf-8")
+
+            motor_v1 = MotorPhytoRAG(vector_db_path=db_dir, corpus_path=corpus_file)
+            estado_v1 = motor_v1.collection.get(include=["metadatas"])
+            self.assertEqual(set(estado_v1["ids"]), {"SYNC-01", "SYNC-02"})
+            self.assertGreaterEqual(
+                len(motor_v1.recuperar_documentos("Cancro en limonero")), 1
+            )
+
+            # 2. Modificar SYNC-01 (nueva dosis y nueva plaga), eliminar SYNC-02 y agregar SYNC-03
+            corpus_v2 = [
+                {
+                    "id": "SYNC-01",
+                    "producto_comercial": "Producto Actualizado",
+                    "ingrediente_activo": "Azufre",
+                    "registro_sanitario_cofepris": "RSCO-SYNC-01",
+                    "cultivo": "Mango",
+                    "problema_fitosanitario": "Antracnosis",
+                    "dosis_autorizada": "4.5 kg/ha",
+                    "intervalo_seguridad_dias": 7,
+                    "aprobado_omri": True,
+                    "compatible_exportacion_usda": None,
+                },
+                {
+                    "id": "SYNC-03",
+                    "producto_comercial": "Producto Nuevo Papayo",
+                    "ingrediente_activo": "Spinetoram",
+                    "registro_sanitario_cofepris": "RSCO-SYNC-03",
+                    "cultivo": "Papayo",
+                    "problema_fitosanitario": "Gusano soldado",
+                    "dosis_autorizada": "200 mL/ha",
+                    "intervalo_seguridad_dias": 1,
+                    "aprobado_omri": False,
+                    "compatible_exportacion_usda": None,
+                },
+            ]
+            corpus_file.write_text(json.dumps(corpus_v2), encoding="utf-8")
+
+            # Reiniciar el motor sobre el mismo directorio de ChromaDB
+            motor_v2 = MotorPhytoRAG(vector_db_path=db_dir, corpus_path=corpus_file)
+            estado_v2 = motor_v2.collection.get(include=["metadatas", "documents"])
+
+            self.assertEqual(set(estado_v2["ids"]), {"SYNC-01", "SYNC-03"})
+            idx_sync01 = estado_v2["ids"].index("SYNC-01")
+            self.assertEqual(
+                estado_v2["metadatas"][idx_sync01]["dosis_autorizada"], "4.5 kg/ha"
+            )
+            self.assertEqual(
+                estado_v2["metadatas"][idx_sync01]["producto_comercial"],
+                "Producto Actualizado",
+            )
+
+            # Verificar búsquedas tras la sincronización
+            self.assertEqual(motor_v2.recuperar_documentos("Cancro en limonero"), [])
+            self.assertEqual(motor_v2.recuperar_documentos("Cenicilla en mango"), [])
+            docs_antrac = motor_v2.recuperar_documentos("Antracnosis en mango")
+            self.assertEqual(len(docs_antrac), 1)
+            self.assertEqual(docs_antrac[0].metadatos["dosis_autorizada"], "4.5 kg/ha")
+
+            # 3. Vaciar el corpus y reiniciar: ChromaDB también debe quedar vacío
+            corpus_file.write_text("[]", encoding="utf-8")
+            motor_v3 = MotorPhytoRAG(vector_db_path=db_dir, corpus_path=corpus_file)
+            self.assertEqual(motor_v3.collection.get()["ids"], [])
+
     def test_filtro_cultivo_anti_offlabel(self):
         """Verifica que el motor no mezcle productos de un cultivo en otro (anti off-label)."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
@@ -186,7 +365,6 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 corpus_path=FIXTURES_PATH,
             )
 
-            # Búsqueda válida para Limonero
             docs_limon = motor.recuperar_documentos(
                 "Cancro bacteriano en huerta", cultivo="Limonero"
             )
@@ -198,13 +376,11 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 )
             )
 
-            # Búsqueda para Mango: la plaga 'Cancro bacteriano' solo está en limón en el fixture
             docs_mango = motor.recuperar_documentos(
                 "Cancro bacteriano en mango", cultivo="mango"
             )
             self.assertEqual(docs_mango, [])
 
-            # Generación para cultivo no coincidente retorna rechazo off-label
             resultado = motor.generar_recomendacion(
                 "Cancro en mango", docs_limon, cultivo="mango"
             )
@@ -275,7 +451,6 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 "Minador de la hoja en limonero", cultivo="limonero"
             )
 
-            # 1. Régimen orgánico con valor desconocido
             res_org = motor.generar_recomendacion(
                 "Minador de la hoja",
                 docs,
@@ -295,7 +470,6 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 res_org.fuente_documental, "Corpus Verificado PhytoRAG-Tropical"
             )
 
-            # 2. Régimen exportación USDA con valor desconocido
             res_usda = motor.generar_recomendacion(
                 "Minador de la hoja",
                 docs,
@@ -329,7 +503,6 @@ class TestMotorPhytoRAG(unittest.TestCase):
             docs = motor.recuperar_documentos("Trips en mango", cultivo="mango")
             self.assertGreaterEqual(len(docs), 1)
 
-            # Rechazo orgánico explícito
             res_org = motor.generar_recomendacion(
                 "Trips en mango", docs, regimen="organico_omri", cultivo="mango"
             )
@@ -346,7 +519,6 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 res_org.fuente_documental, "Corpus Verificado PhytoRAG-Tropical"
             )
 
-            # Rechazo exportación USDA explícito
             res_usda = motor.generar_recomendacion(
                 "Trips en mango", docs, regimen="exportacion_usda", cultivo="mango"
             )
@@ -365,8 +537,8 @@ class TestMotorPhytoRAG(unittest.TestCase):
                 res_usda.fuente_documental, "Corpus Verificado PhytoRAG-Tropical"
             )
 
-    def test_guardrail_narrativa_prohibe_cifras(self):
-        """Verifica que si el LLM incluye cifras o dosis en su narrativa (numérica o con letra), el guardrail la descarte."""
+    def test_narrativa_usa_recomendacion_ficha_sin_texto_libre_llm(self):
+        """Verifica que la narrativa provenga directamente de la ficha y nunca use texto libre del modelo."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
             tmp_path = Path(tmp_dir)
             motor = MotorPhytoRAG(
@@ -375,15 +547,14 @@ class TestMotorPhytoRAG(unittest.TestCase):
             )
             docs = motor.recuperar_documentos("Cenicilla en mango", cultivo="mango")
 
-            # Caso A: Cifras numéricas
-            mock_response_num = MagicMock()
-            mock_response_num.text = (
-                "Recomiendo aplicar 4.5 kg/ha de este producto cada 10 días."
+            mock_response = MagicMock()
+            mock_response.text = (
+                "Recomiendo aplicar dieciséis litros por hectárea inmediatamente."
             )
-            mock_client_num = MagicMock()
-            mock_client_num.models.generate_content.return_value = mock_response_num
+            mock_client = MagicMock()
+            mock_client.models.generate_content.return_value = mock_response
             mock_genai_mod = MagicMock()
-            mock_genai_mod.Client.return_value = mock_client_num
+            mock_genai_mod.Client.return_value = mock_client
 
             with (
                 unittest.mock.patch.dict(
@@ -393,40 +564,16 @@ class TestMotorPhytoRAG(unittest.TestCase):
                     "sys.modules", {"google.genai": mock_genai_mod}
                 ),
             ):
-                res_num = motor.generar_recomendacion(
+                resultado = motor.generar_recomendacion(
                     "Cenicilla en mango", docs, cultivo="mango"
                 )
 
-            self.assertNotIn("4.5 kg/ha", res_num.recomendacion_agronomica)
+            self.assertNotIn("dieciséis", resultado.recomendacion_agronomica)
             self.assertEqual(
-                res_num.recomendacion_agronomica,
+                resultado.recomendacion_agronomica,
                 docs[0].metadatos["recomendacion_agronomica"],
             )
-
-            # Caso B: Cifras en letra
-            mock_response_letra = MagicMock()
-            mock_response_letra.text = (
-                "Recomiendo aplicar dos litros por hectárea cada quince días."
-            )
-            mock_client_num.models.generate_content.return_value = mock_response_letra
-
-            with (
-                unittest.mock.patch.dict(
-                    "os.environ", {"GEMINI_API_KEY": "AIzaSyPruebaValida123456789"}
-                ),
-                unittest.mock.patch.dict(
-                    "sys.modules", {"google.genai": mock_genai_mod}
-                ),
-            ):
-                res_letra = motor.generar_recomendacion(
-                    "Cenicilla en mango", docs, cultivo="mango"
-                )
-
-            self.assertNotIn("dos litros", res_letra.recomendacion_agronomica)
-            self.assertEqual(
-                res_letra.recomendacion_agronomica,
-                docs[0].metadatos["recomendacion_agronomica"],
-            )
+            mock_client.models.generate_content.assert_not_called()
 
 
 if __name__ == "__main__":

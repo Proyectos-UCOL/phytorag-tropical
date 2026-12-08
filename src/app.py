@@ -18,9 +18,13 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 try:
-    from src.rag_engine import MotorPhytoRAG, RecomendacionTratamiento
+    from src.rag_engine import (
+        MotorPhytoRAG,
+        RecomendacionTratamiento,
+        RegimenProduccion,
+    )
 except ModuleNotFoundError:
-    from rag_engine import MotorPhytoRAG, RecomendacionTratamiento
+    from rag_engine import MotorPhytoRAG, RecomendacionTratamiento, RegimenProduccion
 
 load_dotenv()
 
@@ -35,14 +39,14 @@ class ConsultaFitosanitaria(BaseModel):
     """Modelo de entrada para la consulta del agricultor o agrónomo."""
 
     cultivo: str = Field(
-        ..., description="Cultivo analizado (ej. Limon, Mango, Papaya)"
+        ..., description="Cultivo analizado (ej. Limonero, Mango, Papayo)"
     )
     problema_o_sintoma: str = Field(
         ..., description="Plaga, hongo o síntoma observado (ej. Cancro, Trips, HLB)"
     )
-    regimen: str = Field(
+    regimen: RegimenProduccion = Field(
         default="convencional",
-        description="Régimen de producción: 'convencional', 'organico_omri' o 'exportacion_usda'",
+        description="Régimen de producción permitido: 'convencional', 'organico_omri' o 'exportacion_usda'",
     )
     etapa_fenologica: str | None = Field(
         default=None,
@@ -69,7 +73,7 @@ motor_rag = MotorPhytoRAG()
 def consultar_fitosanidad(consulta: ConsultaFitosanitaria):
     """
     Endpoint principal para consultar recomendaciones fitosanitarias.
-    Realiza recuperación híbrida (BM25 + ChromaDB) y generación con Gemini.
+    Realiza recuperación híbrida (BM25 + ChromaDB) y dictamen determinista.
     """
     try:
         # Construir consulta contextualizada
@@ -77,9 +81,12 @@ def consultar_fitosanidad(consulta: ConsultaFitosanitaria):
         if consulta.etapa_fenologica:
             query += f" Etapa: {consulta.etapa_fenologica}."
 
-        # 1. Recuperar fragmentos normativos oficiales con filtro estricto por cultivo
+        # 1. Recuperar fragmentos normativos oficiales con filtro estricto por cultivo y plaga
         contexto_recuperado = motor_rag.recuperar_documentos(
-            query=query, top_k=3, cultivo=consulta.cultivo
+            query=query,
+            top_k=3,
+            cultivo=consulta.cultivo,
+            problema=consulta.problema_o_sintoma,
         )
 
         # 2. Generar dictamen fitosanitario con guardrails deterministas y anti off-label
