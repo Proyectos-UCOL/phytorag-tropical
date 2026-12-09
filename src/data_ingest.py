@@ -7,10 +7,13 @@ Director: Dr. Carlos Flores | Facultad de Telemática — Universidad de Colima
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
 import re
 import subprocess
+import unicodedata
 import zipfile
+from base64 import b64decode
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -18,6 +21,8 @@ from typing import Any, Literal
 
 import pypdf
 import requests
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +31,7 @@ DATA_EVIDENCE = PROJECT_ROOT / "data" / "evidencia"
 DATA_PROCESSED = PROJECT_ROOT / "data" / "processed"
 DATA_APPROVALS = PROJECT_ROOT / "data" / "aprobaciones"
 AUTHORIZED_REVIEWERS_FILE = DATA_APPROVALS / "revisores_autorizados.json"
+REVIEWER_PUBLIC_KEYS_ENV = "PHYTORAG_REVIEWER_PUBLIC_KEYS"
 EXALT_LABEL = "Exalt_etiqueta_web_rev_2025.pdf"
 COFEPRIS_EXALT_EVIDENCE = "Consulta_COFEPRIS_Exalt.png"
 EXALT_CORTEVA_TECHNICAL_SHEET = "Exalt_ficha_tecnica_Corteva_Mex_2026.pdf"
@@ -310,11 +316,27 @@ class EvidenciaCampo(BaseModel):
 
 
 class RegistroAprobacionHumana(BaseModel):
-    """Registro versionado de una aprobación humana explícita."""
+    """Registro firmado de una aprobación humana explícita."""
 
+    id_registro: str
     aprobado_por: str
     fecha_aprobacion: date
     sha256_documento_revisado: str
+    sha256_ficha_aprobada: str
+    firma_ed25519: str
+
+    @field_validator("firma_ed25519")
+    @classmethod
+    def validar_formato_firma(cls, firma: str) -> str:
+        try:
+            firma_decodificada = b64decode(firma, validate=True)
+        except ValueError as error:
+            raise ValueError(
+                "La firma Ed25519 debe estar codificada en Base64."
+            ) from error
+        if len(firma_decodificada) != 64:
+            raise ValueError("La firma Ed25519 debe contener 64 bytes.")
+        return firma
 
 
 class FichaFitosanitaria(BaseModel):
@@ -474,42 +496,298 @@ def cargar_revisores_autorizados() -> set[str]:
     return {revisor.strip() for revisor in revisores}
 
 
-def validar_aprobacion_humana(
+def serializar_payload_aprobacion_humana(
+    aprobacion: RegistroAprobacionHumana,
+) -> bytes:
+    """Devuelve el mensaje canónico firmado por el revisor autorizado."""
+    datos = {
+        "protocolo": "phytorag-human-review-ed25519-v2",
+        "id_registro": aprobacion.id_registro,
+        "aprobado_por": aprobacion.aprobado_por,
+        "fecha_aprobacion": aprobacion.fecha_aprobacion.isoformat(),
+        "sha256_documento_revisado": aprobacion.sha256_documento_revisado,
+        "sha256_ficha_aprobada": aprobacion.sha256_ficha_aprobada,
+    }
+    return json.dumps(
+        datos,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _cargar_claves_publicas_revisores() -> dict[str, Ed25519PublicKey]:
+    """Carga claves Ed25519 públicas desde configuración externa al repositorio."""
+    valor = os.environ.get(REVIEWER_PUBLIC_KEYS_ENV)
+    if not valor:
+        return {}
+    try:
+        claves_configuradas = json.loads(valor)
+    except ValueError as error:
+        raise RuntimeError(
+            f"{REVIEWER_PUBLIC_KEYS_ENV} debe contener un objeto JSON."
+        ) from error
+    if not isinstance(claves_configuradas, dict) or not all(
+        isinstance(nombre, str) and isinstance(clave, str)
+        for nombre, clave in claves_configuradas.items()
+    ):
+        raise RuntimeError(
+            f"{REVIEWER_PUBLIC_KEYS_ENV} debe mapear nombres a claves Base64."
+        )
+
+    claves: dict[str, Ed25519PublicKey] = {}
+    for nombre, clave_base64 in claves_configuradas.items():
+        try:
+            clave_bytes = b64decode(clave_base64, validate=True)
+            if len(clave_bytes) != 32:
+                raise ValueError("la clave debe contener 32 bytes")
+            claves[nombre] = Ed25519PublicKey.from_public_bytes(clave_bytes)
+        except ValueError as error:
+            raise RuntimeError(
+                f"La clave pública Ed25519 configurada para {nombre!r} no es válida."
+            ) from error
+    return claves
+
+
+def _validar_firma_aprobacion_humana(
+    aprobacion: RegistroAprobacionHumana,
+) -> tuple[bool, str]:
+    """Valida la identidad autorizada y la firma sobre el payload canónico."""
+    if aprobacion.aprobado_por not in cargar_revisores_autorizados():
+        return False, "El revisor no está en la lista de revisores autorizados."
+    clave_publica = _cargar_claves_publicas_revisores().get(aprobacion.aprobado_por)
+    if clave_publica is None:
+        return (
+            False,
+            "No hay una clave pública Ed25519 configurada para el revisor autorizado.",
+        )
+    try:
+        firma = b64decode(aprobacion.firma_ed25519, validate=True)
+        clave_publica.verify(firma, serializar_payload_aprobacion_humana(aprobacion))
+    except (InvalidSignature, ValueError):
+        return False, "La firma Ed25519 de la aprobación humana no es válida."
+    return True, "Firma Ed25519 válida."
+
+
+def _validar_aprobacion_humana(
     ficha: "FichaFitosanitaria",
     directorio: Path | None = None,
-) -> tuple[bool, str]:
-    """Valida la aprobación versionada y su correspondencia con el documento actual."""
+) -> tuple[RegistroAprobacionHumana | None, str]:
     ruta_aprobacion = (directorio or DATA_APPROVALS) / f"{ficha.id_registro}.json"
     if not ruta_aprobacion.is_file():
-        return False, f"No existe el registro de aprobación humana: {ruta_aprobacion}"
+        return None, f"No existe el registro de aprobación humana: {ruta_aprobacion}"
 
     try:
         aprobacion = RegistroAprobacionHumana.model_validate(
             json.loads(ruta_aprobacion.read_text(encoding="utf-8"))
         )
     except (OSError, ValueError) as error:
-        return False, f"Registro de aprobación humana inválido: {error}"
+        return None, f"Registro de aprobación humana inválido: {error}"
 
-    if aprobacion.aprobado_por not in cargar_revisores_autorizados():
-        return False, "El revisor no está en la lista de revisores autorizados."
+    if aprobacion.id_registro != ficha.id_registro:
+        return None, "El identificador de ficha firmado no coincide con el registro."
 
     documento = Path(ficha.trazabilidad.documento_o_url)
     if not documento.is_absolute():
         documento = PROJECT_ROOT / documento
     hash_actual = hash_sha256(documento)
     if hash_actual is None:
-        return False, f"No existe el documento revisado: {documento}"
+        return None, f"No existe el documento revisado: {documento}"
     if aprobacion.sha256_documento_revisado != hash_actual:
-        return False, (
+        return None, (
             "El hash del documento aprobado no coincide con la fuente actual: "
             f"{documento}"
         )
-    return True, "Aprobación humana válida."
+    if aprobacion.sha256_ficha_aprobada != hash_sha256_ficha_aprobada(ficha):
+        return None, (
+            "El hash de la ficha aprobada no coincide con el contenido actual "
+            "que se exportaría al corpus."
+        )
+    firma_valida, motivo_firma = _validar_firma_aprobacion_humana(aprobacion)
+    if not firma_valida:
+        return None, motivo_firma
+    return aprobacion, "Aprobación humana válida."
+
+
+def validar_aprobacion_humana(
+    ficha: "FichaFitosanitaria",
+    directorio: Path | None = None,
+) -> tuple[bool, str]:
+    """Valida la aprobación versionada y su correspondencia con el documento actual."""
+    aprobacion, motivo = _validar_aprobacion_humana(ficha, directorio)
+    return aprobacion is not None, motivo
 
 
 def normalizar_fragmento_evidencia(texto: str) -> str:
-    """Normaliza espacios para cotejar fragmentos PDF sin alterar sus palabras."""
-    return re.sub(r"\s+", " ", texto).strip().casefold()
+    """Normaliza acentos, espacios y puntuación para cotejar fragmentos de texto."""
+    sin_diacriticos = "".join(
+        caracter
+        for caracter in unicodedata.normalize("NFKD", texto.casefold())
+        if not unicodedata.combining(caracter)
+    )
+    return re.sub(r"[\W_]+", " ", sin_diacriticos).strip()
+
+
+def _contiene_fragmento_evidencia(texto: str, fragmento: str) -> bool:
+    texto_normalizado = normalizar_fragmento_evidencia(texto)
+    fragmento_normalizado = normalizar_fragmento_evidencia(fragmento)
+    return bool(fragmento_normalizado) and (
+        f" {fragmento_normalizado} " in f" {texto_normalizado} "
+    )
+
+
+def _aprobacion_humana_vinculada(
+    aprobacion: RegistroAprobacionHumana | None,
+    hash_documento: str,
+    ficha: "FichaFitosanitaria | None" = None,
+) -> bool:
+    if (
+        aprobacion is None
+        or ficha is None
+        or aprobacion.sha256_documento_revisado != hash_documento
+        or aprobacion.sha256_ficha_aprobada != hash_sha256_ficha_aprobada(ficha)
+    ):
+        return False
+    firma_valida, _ = _validar_firma_aprobacion_humana(aprobacion)
+    return firma_valida
+
+
+def _cargar_fuente_cita(
+    cita: CitaEvidencia,
+    cache: dict[
+        tuple[str, str],
+        tuple[str | None, dict[int, str] | None, str | None],
+    ],
+) -> tuple[str | None, dict[int, str] | None, str | None]:
+    """Carga una fuente local y extrae sus páginas una sola vez por validación."""
+    nombre = cita.archivo
+    if not nombre or Path(nombre).name != nombre or nombre in {".", ".."}:
+        return None, None, "La ruta de la cita debe ser un nombre de archivo local."
+
+    if cita.metodo_verificacion == "extraccion_textual_pdf":
+        ruta = DATA_RAW / nombre
+    elif cita.metodo_verificacion == "inspeccion_visual_asistida_por_agente":
+        ruta = DATA_EVIDENCE / nombre
+    else:
+        ruta = DATA_RAW / nombre
+
+    clave = (cita.metodo_verificacion, nombre)
+    if clave in cache:
+        return cache[clave]
+
+    hash_actual = hash_sha256(ruta)
+    paginas: dict[int, str] | None = None
+    error_lectura: str | None = None
+    if hash_actual is not None and cita.metodo_verificacion == "extraccion_textual_pdf":
+        try:
+            lector = pypdf.PdfReader(str(ruta))
+            if lector.is_encrypted:
+                error_lectura = "El PDF está cifrado y no se puede extraer su texto."
+            else:
+                paginas = {
+                    numero: pagina.extract_text() or ""
+                    for numero, pagina in enumerate(lector.pages, start=1)
+                }
+        except (
+            OSError,
+            ValueError,
+            pypdf.errors.PdfReadError,
+            pypdf.errors.FileNotDecryptedError,
+        ) as error:
+            error_lectura = f"No se pudo leer el PDF: {error}"
+    elif (
+        hash_actual is not None
+        and cita.metodo_verificacion == "extraccion_textual_html"
+    ):
+        try:
+            texto = ruta.read_text(encoding="utf-8")
+            paginas = {1: texto}
+        except (OSError, UnicodeError) as error:
+            error_lectura = f"No se pudo leer la fuente HTML: {error}"
+
+    resultado = (hash_actual, paginas, error_lectura)
+    cache[clave] = resultado
+    return resultado
+
+
+def _validar_cita_fuente(
+    cita: CitaEvidencia,
+    aprobacion: RegistroAprobacionHumana | None,
+    cache: dict[
+        tuple[str, str],
+        tuple[str | None, dict[int, str] | None, str | None],
+    ],
+    ficha: "FichaFitosanitaria | None" = None,
+) -> tuple[bool, str, str | None]:
+    hash_actual, paginas, error_lectura = _cargar_fuente_cita(cita, cache)
+    if hash_actual is None:
+        return False, f"No existe el archivo citado: {cita.archivo}.", None
+    if not cita.sha256 or cita.sha256 != hash_actual:
+        return (
+            False,
+            f"El SHA-256 de {cita.archivo} no coincide con el archivo actual.",
+            hash_actual,
+        )
+    if error_lectura is not None:
+        return False, error_lectura, hash_actual
+
+    if cita.metodo_verificacion == "extraccion_textual_pdf":
+        coincidencia = re.fullmatch(
+            r"\s*Página\s+(\d+)\s*", cita.ubicacion, re.IGNORECASE
+        )
+        if coincidencia is None:
+            return False, "La cita PDF debe indicar una página exacta.", hash_actual
+        pagina = int(coincidencia.group(1))
+        texto_pagina = (paginas or {}).get(pagina, "")
+        if not texto_pagina.strip():
+            if _aprobacion_humana_vinculada(aprobacion, hash_actual, ficha):
+                return (
+                    True,
+                    "PDF sin texto; revisión humana vinculada al hash exacto.",
+                    hash_actual,
+                )
+            return (
+                False,
+                f"El PDF citado no contiene texto extraíble en la página {pagina}.",
+                hash_actual,
+            )
+        if not _contiene_fragmento_evidencia(texto_pagina, cita.fragmento):
+            return (
+                False,
+                f"El fragmento no aparece en la página {pagina} del PDF.",
+                hash_actual,
+            )
+    elif cita.metodo_verificacion == "extraccion_textual_html":
+        texto = (paginas or {}).get(1, "")
+        if not _contiene_fragmento_evidencia(texto, cita.fragmento):
+            return False, "El fragmento no aparece en el HTML citado.", hash_actual
+    elif not cita.no_verificado_por_ocr:
+        return (
+            False,
+            "La cita visual debe indicar que no se verificó mediante OCR.",
+            hash_actual,
+        )
+
+    return True, "Cita verificada contra su archivo local.", hash_actual
+
+
+def _valor_campo_respaldado_por_citas(nombre: str, campo: EvidenciaCampo) -> bool:
+    if campo.valor is None:
+        return True
+    if nombre == "producto_comercial":
+        return isinstance(campo.valor, str) and any(
+            _contiene_fragmento_evidencia(cita.fragmento, campo.valor)
+            for cita in campo.citas
+        )
+    if nombre == "is_dias":
+        if not isinstance(campo.valor, (int, float)) or isinstance(campo.valor, bool):
+            return False
+        return any(
+            _contiene_fragmento_evidencia(cita.fragmento, f"{campo.valor} día")
+            or _contiene_fragmento_evidencia(cita.fragmento, f"{campo.valor} días")
+            for cita in campo.citas
+        )
+    return True
 
 
 def cita_pdf(
@@ -929,6 +1207,31 @@ def serializar_ficha_motor_rag(ficha: FichaFitosanitaria) -> dict[str, Any]:
     }
 
 
+def hash_sha256_ficha_aprobada(ficha: FichaFitosanitaria) -> str:
+    """Calcula el hash canónico de los datos de ficha exportados al corpus."""
+    ficha_serializada = ficha.model_dump(
+        mode="json",
+        exclude={
+            "revision_documental_aprobada",
+            "estado_revision_documental",
+            "observaciones",
+        },
+    )
+    contenido_motor = serializar_ficha_motor_rag(ficha)
+    contenido_motor.pop("estado_verificacion", None)
+    serializado = json.dumps(
+        {
+            "ficha": ficha_serializada,
+            "corpus_motor_rag": contenido_motor,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(serializado).hexdigest()
+
+
 def construir_evidencia_campos_exalt(
     documento: dict[str, Any],
     combinacion: dict[str, Any],
@@ -1203,13 +1506,25 @@ def construir_evidencia_campos_exalt(
 
 def validar_evidencia_documental_exalt(
     evidencia: dict[str, EvidenciaCampo],
-    paginas: dict[int, str] | None,
     hashes_actuales: dict[str, str | None],
+    aprobacion: RegistroAprobacionHumana | None = None,
+    ficha: FichaFitosanitaria | None = None,
 ) -> tuple[bool, list[str]]:
-    """Comprueba cobertura, citas literales, hashes y límites de autoridad."""
+    """Comprueba las citas contra los archivos locales, sus hashes y su alcance."""
     motivos: list[str] = []
     for archivo, hash_revisado in EXALT_REVIEWED_SOURCE_HASHES.items():
-        if hashes_actuales.get(archivo) != hash_revisado:
+        ruta = (
+            DATA_EVIDENCE / archivo
+            if archivo == COFEPRIS_EXALT_EVIDENCE
+            else DATA_RAW / archivo
+        )
+        hash_local = hash_sha256(ruta)
+        hash_revisado_valido = hash_local == hash_revisado or (
+            archivo == EXALT_LABEL
+            and hash_local is not None
+            and _aprobacion_humana_vinculada(aprobacion, hash_local, ficha)
+        )
+        if hashes_actuales.get(archivo) != hash_local or not hash_revisado_valido:
             motivos.append(
                 f"La fuente {archivo} falta o cambió desde la revisión asistida."
             )
@@ -1219,6 +1534,10 @@ def validar_evidencia_documental_exalt(
             "Faltan campos con evidencia o motivo explícito: "
             + ", ".join(sorted(faltantes))
         )
+    cache: dict[
+        tuple[str, str],
+        tuple[str | None, dict[int, str] | None, str | None],
+    ] = {}
     for nombre, campo in evidencia.items():
         estado = campo.estado
         citas = campo.citas
@@ -1229,38 +1548,23 @@ def validar_evidencia_documental_exalt(
         if not citas:
             motivos.append(f"El campo {nombre} no tiene citas.")
             continue
+        if not _valor_campo_respaldado_por_citas(nombre, campo):
+            motivos.append(
+                f"El valor de {nombre} no aparece como texto completo en sus citas."
+            )
         for cita in citas:
             archivo = cita.archivo
-            digest = cita.sha256
-            if not archivo or digest is None:
+            if not archivo or cita.sha256 is None:
                 motivos.append(f"La cita del campo {nombre} carece de archivo o hash.")
                 continue
-            if hashes_actuales.get(archivo) != digest:
+            valida, motivo, hash_local = _validar_cita_fuente(
+                cita, aprobacion, cache, ficha
+            )
+            if not valida:
+                motivos.append(f"La cita de {nombre} no es válida: {motivo}")
+            if hash_local is None or hashes_actuales.get(archivo) != hash_local:
                 motivos.append(
                     f"El hash de la fuente de {nombre} no coincide con el archivo actual."
-                )
-            if (
-                cita.metodo_verificacion == "extraccion_textual_pdf"
-                and paginas is not None
-            ):
-                match = re.search(r"Página (\d+)", cita.ubicacion)
-                if match is None:
-                    motivos.append(f"La cita PDF de {nombre} carece de página.")
-                    continue
-                texto_pagina = paginas.get(int(match.group(1)), "")
-                if normalizar_fragmento_evidencia(
-                    cita.fragmento
-                ) not in normalizar_fragmento_evidencia(texto_pagina):
-                    motivos.append(
-                        f"El fragmento de {nombre} no aparece en la página citada."
-                    )
-            elif (
-                cita.archivo == COFEPRIS_EXALT_EVIDENCE
-                and cita.metodo_verificacion == "inspeccion_visual_asistida_por_agente"
-                and not cita.no_verificado_por_ocr
-            ):
-                motivos.append(
-                    f"La cita visual de {nombre} debe indicar que no fue verificada por OCR."
                 )
     if "limitacion_documental" not in evidencia:
         motivos.append("No se declaró la limitación de autoridad de la etiqueta.")
@@ -1269,24 +1573,39 @@ def validar_evidencia_documental_exalt(
 
 def puede_aprobar_ficha(
     evidencia: dict[str, EvidenciaCampo],
-    evidencia_completa_y_vigente: bool,
+    validacion_evidencia_documental: bool,
     aprobacion: RegistroAprobacionHumana | None = None,
     sha256_documento_actual: str | None = None,
+    ficha: FichaFitosanitaria | None = None,
 ) -> bool:
-    """Criterio de evidencia (decisión de Carlos, 2026-11-23):
+    """Aplica el control final después de validar evidencia y vigencia externa.
 
-    Una ficha es aprobable cuando reúne tres elementos verificables de forma general:
-    1. Etiqueta publicada por el fabricante (titular del registro), con SHA-256 verificado.
-    2. Consulta oficial de COFEPRIS (registro, ingrediente, cultivo y vigencia).
-    3. Registro de aprobación humana válido emitido por un revisor autorizado.
+    La bandera debe provenir de la validación documental previa; esta función no
+    consulta COFEPRIS ni infiere vigencia. Aun así, vuelve a cotejar los archivos
+    locales, las citas, el hash de la etiqueta y la aprobación humana.
     """
-    etiqueta = evidencia.get("etiqueta_fabricante_verificada") or evidencia.get(
-        "etiqueta_oficial_verificada"
+    etiqueta = next(
+        (
+            evidencia[nombre]
+            for nombre in (
+                "etiqueta_fabricante_verificada",
+                "etiqueta_oficial_verificada",
+            )
+            if nombre in evidencia
+        ),
+        None,
     )
-    cofepris = (
-        evidencia.get("consulta_cofepris_verificada")
-        or evidencia.get("registro_cofepris")
-        or evidencia.get("consulta_cofepris")
+    cofepris = next(
+        (
+            evidencia[nombre]
+            for nombre in (
+                "consulta_cofepris_verificada",
+                "registro_cofepris",
+                "consulta_cofepris",
+            )
+            if nombre in evidencia
+        ),
+        None,
     )
     tiene_etiqueta_valida = (
         etiqueta is not None
@@ -1294,34 +1613,83 @@ def puede_aprobar_ficha(
         and etiqueta.estado == "respaldado_en_fuente"
         and bool(etiqueta.citas)
     )
-    # Si la evidencia declara consulta COFEPRIS, debe tener citas verificables
-    tiene_cofepris_valido = cofepris is None or bool(cofepris.citas)
-    tiene_aprobacion_humana = (
-        aprobacion is not None
-        and aprobacion.aprobado_por in cargar_revisores_autorizados()
-        and sha256_documento_actual is not None
-        and aprobacion.sha256_documento_revisado == sha256_documento_actual
+    tiene_cofepris_valido = (
+        cofepris is not None
+        and cofepris.valor is not None
+        and cofepris.estado == "respaldado_en_fuente"
+        and bool(cofepris.citas)
     )
-    return (
-        evidencia_completa_y_vigente
+    if not (
+        validacion_evidencia_documental is True
         and tiene_etiqueta_valida
         and tiene_cofepris_valido
-        and tiene_aprobacion_humana
+        and aprobacion is not None
+        and sha256_documento_actual is not None
+        and ficha is not None
+    ):
+        return False
+    if (
+        aprobacion.sha256_ficha_aprobada != hash_sha256_ficha_aprobada(ficha)
+        or aprobacion.id_registro != ficha.id_registro
+    ):
+        return False
+
+    cache: dict[
+        tuple[str, str],
+        tuple[str | None, dict[int, str] | None, str | None],
+    ] = {}
+    hashes_etiqueta: set[str] = set()
+    tiene_cita_visual_cofepris = False
+    for campo in evidencia.values():
+        for cita in campo.citas:
+            valida, _, hash_local = _validar_cita_fuente(cita, aprobacion, cache, ficha)
+            if not valida:
+                return False
+    for cita in etiqueta.citas:
+        _, _, hash_local = _validar_cita_fuente(cita, aprobacion, cache, ficha)
+        if hash_local is None:
+            return False
+        if cita.metodo_verificacion == "extraccion_textual_pdf":
+            hashes_etiqueta.add(hash_local)
+        else:
+            return False
+    for cita in cofepris.citas:
+        if cita.metodo_verificacion == "inspeccion_visual_asistida_por_agente":
+            tiene_cita_visual_cofepris = True
+        else:
+            valida, _, _ = _validar_cita_fuente(cita, aprobacion, cache, ficha)
+            if not valida:
+                return False
+
+    if (
+        len(hashes_etiqueta) != 1
+        or next(iter(hashes_etiqueta)) != sha256_documento_actual
+        or not tiene_cita_visual_cofepris
+        or not _aprobacion_humana_vinculada(aprobacion, sha256_documento_actual, ficha)
+    ):
+        return False
+
+    return all(
+        _valor_campo_respaldado_por_citas(nombre, evidencia[nombre])
+        for nombre in ("producto_comercial", "is_dias")
+        if nombre in evidencia
     )
 
 
 def puede_aprobar_exalt(
     evidencia: dict[str, EvidenciaCampo],
-    evidencia_completa_y_vigente: bool,
+    validacion_evidencia_documental: bool,
     aprobacion: RegistroAprobacionHumana | None = None,
     sha256_documento_actual: str | None = None,
+    ficha: FichaFitosanitaria | None = None,
 ) -> bool:
     """Conserva compatibilidad hacia atrás delegando al nuevo criterio de evidencia."""
     return puede_aprobar_ficha(
         evidencia,
-        evidencia_completa_y_vigente,
+        validacion_evidencia_documental,
         aprobacion=aprobacion,
         sha256_documento_actual=sha256_documento_actual,
+        ficha=ficha,
     )
 
 
@@ -1792,8 +2160,8 @@ def crear_fichas_exalt_validadas(
         evidencia = construir_evidencia_campos_exalt(documento, combinacion, hashes)
         evidencia_completa, motivos_evidencia = validar_evidencia_documental_exalt(
             evidencia,
-            paginas,
             hashes,
+            ficha=None,
         )
         # La revisión asistida no reemplaza una etiqueta autorizada verificable.
         aprobada = puede_aprobar_exalt(evidencia, evidencia_completa)
@@ -1898,13 +2266,14 @@ def clasificar_y_exportar(
     fichas_clasificadas: list[FichaFitosanitaria] = []
     for ficha in fichas:
         if ficha.id_registro.startswith("FICH-EXALT-"):
+            aprobacion_humana, _ = _validar_aprobacion_humana(ficha)
             evidencia_completa, motivos_evidencia = validar_evidencia_documental_exalt(
                 ficha.evidencia_documental,
-                None,
                 hashes_actuales,
+                aprobacion=aprobacion_humana,
+                ficha=ficha,
             )
-            # Con el criterio nuevo (2026-11-23), se verifica si cuenta con aprobación humana válida
-            aprobada_humana, _ = validar_aprobacion_humana(ficha)
+            aprobada_humana = aprobacion_humana is not None
             if evidencia_completa and aprobada_humana:
                 estado = "APROBADO_CON_CRITERIO_NUEVO_2026_11_23"
                 ficha = ficha.model_copy(
@@ -2163,9 +2532,17 @@ def crear_instrucciones_paquete() -> str:
    `Mango` y `Papayo`.
 8. Exalt permanece pendiente de etiqueta oficial verificable, confirmacion de
     formulacion y aprobacion humana. Toda ficha requiere
-    `data/aprobaciones/<id_registro>.json` con `aprobado_por`,
-    `fecha_aprobacion` y `sha256_documento_revisado`. El hash debe coincidir
-    con el documento actual.
+    `data/aprobaciones/<id_registro>.json` con `id_registro`, `aprobado_por`,
+    `fecha_aprobacion`, `sha256_documento_revisado`, `sha256_ficha_aprobada` y
+    `firma_ed25519`. La firma autentica esos campos en JSON canonico. La huella
+    cubre el modelo completo
+    y el contrato RAG, excepto el estado de verificacion, la bandera de aprobacion
+    y observaciones, que el pipeline deriva o actualiza durante la clasificacion.
+    La variable externa
+    `PHYTORAG_REVIEWER_PUBLIC_KEYS` debe contener un objeto JSON que mapee los
+    nombres autorizados a claves publicas Ed25519 Base64 de 32 bytes. No se
+    incluyen claves privadas ni claves publicas reales en el paquete. El hash
+    debe coincidir con el documento actual.
 
 Las cuatro fuentes publicas se descargan y validan automaticamente. La captura
 manual de COFEPRIS Exalt debe obtenerse siguiendo `data/raw/README.md`; si falta,
@@ -2288,8 +2665,14 @@ def crear_manifiesto_y_paquete() -> Path:
         + "incluyen en este paquete.\n"
         + "- Aprobación humana: no registrada ni atribuida.\n"
         + "- Toda ficha requiere aprobación humana versionada en "
-        + "`data/aprobaciones/<id_registro>.json`; el hash debe coincidir con "
-        + "el documento actual.\n"
+        + "`data/aprobaciones/<id_registro>.json`, firmada con Ed25519 sobre "
+        + "el identificador, revisor, fecha, SHA-256 del documento y huella "
+        + "canónica del contenido sustantivo exportado al corpus. "
+        + "`PHYTORAG_REVIEWER_PUBLIC_KEYS` debe configurarse fuera del repositorio "
+        + "como objeto JSON de nombres autorizados a claves públicas Base64 de "
+        + "32 bytes; sin una clave válida la aprobación falla cerrada. El hash "
+        + "del documento y la huella de ficha deben coincidir con los datos "
+        + "actuales.\n"
         + "- Fuentes públicas faltantes se descargan y validan contra hashes "
         + "esperados; la captura COFEPRIS Exalt requiere el procedimiento de "
         + "`data/raw/README.md`. La captura exacta se conserva en "
