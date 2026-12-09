@@ -1,16 +1,26 @@
 """Pruebas de evidencia documental asistida y chunks separados para Issue #1."""
 
+import base64
+import json
 import tempfile
+import unicodedata
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
 from src.data_ingest import (
     COFEPRIS_EXALT_EVIDENCE,
+    DATA_EVIDENCE,
     EXALT_COMBINACIONES,
     EXALT_CORTEVA_TECHNICAL_SHEET_SHA256,
     EXALT_LABEL,
-    EXALT_REVIEWED_SOURCE_HASHES,
+    REVIEWER_PUBLIC_KEYS_ENV,
     CitaEvidencia,
     DosisEspecificacion,
     EvidenciaCampo,
@@ -18,16 +28,67 @@ from src.data_ingest import (
     RegistroAprobacionHumana,
     TrazabilidadFuente,
     asegurar_fuente_publica,
+    clasificar_y_exportar,
     construir_evidencia_campos_exalt,
     construir_informe_busqueda_documental_exalt,
     construir_texto_exalt,
     hash_sha256,
+    hash_sha256_ficha_aprobada,
     puede_aprobar_exalt,
+    puede_aprobar_ficha,
     serializar_ficha_motor_rag,
     serializar_metadatos_ficha,
+    serializar_payload_aprobacion_humana,
     validar_aprobacion_humana,
     validar_evidencia_documental_exalt,
 )
+
+
+def escribir_pdf_temporal(
+    ruta: Path, paginas: list[str], incluir_texto: bool = True
+) -> None:
+    """Escribe páginas PDF con texto extraíble usando pypdf."""
+    escritor = PdfWriter()
+    for texto in paginas:
+        pagina = escritor.add_blank_page(width=612, height=792)
+        if not incluir_texto:
+            continue
+        fuente = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+                NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+            }
+        )
+        referencia_fuente = escritor._add_object(fuente)
+        pagina[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject(
+                    {NameObject("/F1"): referencia_fuente}
+                )
+            }
+        )
+        texto_ascii = unicodedata.normalize("NFKD", texto)
+        texto_ascii = texto_ascii.encode("ascii", "ignore").decode("ascii")
+        lineas = texto_ascii.splitlines() or [texto_ascii]
+        operaciones = [b"BT /F1 8 Tf 36 750 Td"]
+        for linea in lineas:
+            literal = (
+                (linea + " ")
+                .encode("ascii")
+                .replace(b"\\", b"\\\\")
+                .replace(b"(", b"\\(")
+                .replace(b")", b"\\)")
+            )
+            operaciones.extend((b"(" + literal + b") Tj", b"T*"))
+        operaciones.append(b"ET")
+        contenido = DecodedStreamObject()
+        contenido.set_data(b"\n".join(operaciones))
+        pagina[NameObject("/Contents")] = escritor._add_object(contenido)
+
+    with ruta.open("wb") as archivo:
+        escritor.write(archivo)
 
 
 def documento_exalt_minimo() -> dict:
@@ -101,11 +162,135 @@ def documento_exalt_minimo() -> dict:
 
 class EvidenciaDocumentalExaltTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.clave_privada_revisor = Ed25519PrivateKey.generate()
+        clave_publica = self.clave_privada_revisor.public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw
+        )
+        patch_claves = patch.dict(
+            "os.environ",
+            {
+                REVIEWER_PUBLIC_KEYS_ENV: json.dumps(
+                    {
+                        "Dr. Carlos Flores": base64.b64encode(clave_publica).decode(
+                            "ascii"
+                        )
+                    }
+                )
+            },
+        )
+        patch_claves.start()
+        self.addCleanup(patch_claves.stop)
+
         self.documento = documento_exalt_minimo()
         self.paginas = {
             pagina["pagina"]: pagina["texto"] for pagina in self.documento["paginas"]
         }
-        self.hashes = dict(EXALT_REVIEWED_SOURCE_HASHES)
+        self.directorio_temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directorio_temporal.cleanup)
+        self.directorio_raw = Path(self.directorio_temporal.name)
+        self.pdf_etiqueta = self.directorio_raw / EXALT_LABEL
+        escribir_pdf_temporal(
+            self.pdf_etiqueta,
+            [pagina["texto"] for pagina in self.documento["paginas"]],
+        )
+        patcher = patch("src.data_ingest.DATA_RAW", self.directorio_raw)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.hashes = {
+            EXALT_LABEL: hash_sha256(self.pdf_etiqueta),
+            COFEPRIS_EXALT_EVIDENCE: hash_sha256(
+                DATA_EVIDENCE / COFEPRIS_EXALT_EVIDENCE
+            ),
+        }
+        patch_hashes = patch.dict(
+            "src.data_ingest.EXALT_REVIEWED_SOURCE_HASHES", self.hashes
+        )
+        patch_hashes.start()
+        self.addCleanup(patch_hashes.stop)
+
+    def crear_aprobacion(
+        self,
+        id_registro: str,
+        sha256_documento: str,
+        aprobado_por: str = "Dr. Carlos Flores",
+        ficha: FichaFitosanitaria | None = None,
+        sha256_ficha: str | None = None,
+    ) -> RegistroAprobacionHumana:
+        if ficha is not None:
+            sha256_ficha = hash_sha256_ficha_aprobada(ficha)
+        aprobacion = RegistroAprobacionHumana(
+            id_registro=id_registro,
+            aprobado_por=aprobado_por,
+            fecha_aprobacion="2026-11-23",
+            sha256_documento_revisado=sha256_documento,
+            sha256_ficha_aprobada=sha256_ficha or "0" * 64,
+            firma_ed25519=base64.b64encode(bytes(64)).decode("ascii"),
+        )
+        firma = self.clave_privada_revisor.sign(
+            serializar_payload_aprobacion_humana(aprobacion)
+        )
+        return aprobacion.model_copy(
+            update={"firma_ed25519": base64.b64encode(firma).decode("ascii")}
+        )
+
+    def crear_ficha_para_aprobacion(
+        self,
+        id_registro: str,
+        documento: Path,
+        *,
+        cultivo: str = "Limonero",
+        dosis_minima: float = 400,
+    ) -> FichaFitosanitaria:
+        return FichaFitosanitaria(
+            id_registro=id_registro,
+            cultivo=cultivo,
+            problema_fitosanitario="Diaphorina citri",
+            producto_comercial="Exalt",
+            ingrediente_activo="spinetoram",
+            registro_cofepris="RSCO-TEST",
+            dosis=DosisEspecificacion(
+                minima=dosis_minima,
+                maxima=600,
+                unidad="mL/ha",
+                texto_etiqueta="400 - 600",
+            ),
+            is_dias=1,
+            texto_fragmento="Ficha sintética de prueba",
+            trazabilidad=TrazabilidadFuente(
+                documento_o_url=str(documento),
+                ubicacion_fuente="Página 1",
+                sha256=hash_sha256(documento),
+            ),
+        )
+
+    def evidencia_aprobable(self) -> dict[str, EvidenciaCampo]:
+        evidencia_exalt = construir_evidencia_campos_exalt(
+            self.documento, EXALT_COMBINACIONES[0], self.hashes
+        )
+        return {
+            "etiqueta_fabricante_verificada": EvidenciaCampo(
+                valor=True,
+                estado="respaldado_en_fuente",
+                citas=[
+                    CitaEvidencia(
+                        archivo=EXALT_LABEL,
+                        sha256=self.hashes[EXALT_LABEL],
+                        ubicacion="Página 1",
+                        fragmento="REGISTRO SANITARIO No.: RSCO-INAC-0103X-301-064-006",
+                        metodo_verificacion="extraccion_textual_pdf",
+                        alcance="Identificación del fabricante en la etiqueta.",
+                    )
+                ],
+            ),
+            "consulta_cofepris_verificada": EvidenciaCampo(
+                valor=True,
+                estado="respaldado_en_fuente",
+                citas=[evidencia_exalt["producto_comercial"].citas[0]],
+            ),
+            "producto_comercial": evidencia_exalt["producto_comercial"],
+            "is_dias": evidencia_exalt["is_dias"],
+        }
 
     def test_metadatos_exportados_incluyen_dosis_y_campos_canonicos(self) -> None:
         ficha = FichaFitosanitaria(
@@ -217,7 +402,7 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
                     self.documento, combinacion, self.hashes
                 )
                 completa, motivos = validar_evidencia_documental_exalt(
-                    evidencia, self.paginas, self.hashes
+                    evidencia, self.hashes
                 )
                 self.assertTrue(completa, motivos)
                 self.assertEqual(evidencia["dosis"].valor, combinacion["dosis_texto"])
@@ -265,11 +450,161 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
         evidencia = construir_evidencia_campos_exalt(
             self.documento, EXALT_COMBINACIONES[0], self.hashes
         )
-        completa, motivos = validar_evidencia_documental_exalt(
-            evidencia, self.paginas, self.hashes
-        )
+        completa, motivos = validar_evidencia_documental_exalt(evidencia, self.hashes)
         self.assertTrue(completa, motivos)
         self.assertFalse(puede_aprobar_exalt(evidencia, completa))
+
+    def test_is_dias_nulo_conserva_estado_desconocido(self) -> None:
+        evidencia = construir_evidencia_campos_exalt(
+            self.documento, EXALT_COMBINACIONES[0], self.hashes
+        )
+        evidencia["is_dias"] = EvidenciaCampo(
+            valor=None,
+            estado="desconocido",
+            motivo="La fuente no permite determinar el intervalo de seguridad.",
+        )
+
+        completa, motivos = validar_evidencia_documental_exalt(evidencia, self.hashes)
+
+        self.assertTrue(completa, motivos)
+        self.assertIsNone(evidencia["is_dias"].valor)
+        ficha = FichaFitosanitaria(
+            id_registro="FICH-TEST-IS-NULL",
+            cultivo="Limonero",
+            problema_fitosanitario="Diaphorina citri",
+            is_dias=None,
+            trazabilidad=TrazabilidadFuente(
+                documento_o_url="etiqueta.pdf",
+                ubicacion_fuente="Página 1",
+                sha256=None,
+            ),
+        )
+        self.assertIsNone(serializar_metadatos_ficha(ficha)["is_dias"])
+
+    def test_valores_producto_e_is_requieren_coincidencia_textual_completa(
+        self,
+    ) -> None:
+        evidencia = construir_evidencia_campos_exalt(
+            self.documento, EXALT_COMBINACIONES[0], self.hashes
+        )
+        producto_falso = {
+            **evidencia,
+            "producto_comercial": evidencia["producto_comercial"].model_copy(
+                update={"valor": "Exaltante"}
+            ),
+        }
+        completa, motivos = validar_evidencia_documental_exalt(
+            producto_falso, self.hashes
+        )
+        self.assertFalse(completa)
+        self.assertTrue(any("producto_comercial" in motivo for motivo in motivos))
+
+        is_falso = {
+            **evidencia,
+            "is_dias": evidencia["is_dias"].model_copy(update={"valor": 21}),
+        }
+        completa, motivos = validar_evidencia_documental_exalt(is_falso, self.hashes)
+        self.assertFalse(completa)
+        self.assertTrue(any("is_dias" in motivo for motivo in motivos))
+
+    def test_pdf_con_hash_correcto_rechaza_cita_inventada_y_pagina_incorrecta(
+        self,
+    ) -> None:
+        evidencia = construir_evidencia_campos_exalt(
+            self.documento, EXALT_COMBINACIONES[0], self.hashes
+        )
+        dosis = evidencia["dosis"]
+        cita = dosis.citas[0]
+        self.assertEqual(cita.sha256, self.hashes[EXALT_LABEL])
+
+        cita_inventada = cita.model_copy(update={"fragmento": "Dosis 999 L/ha"})
+        evidencia_inventada = {
+            **evidencia,
+            "dosis": dosis.model_copy(update={"citas": [cita_inventada]}),
+        }
+        completa, motivos = validar_evidencia_documental_exalt(
+            evidencia_inventada, self.hashes
+        )
+        self.assertFalse(completa)
+        self.assertTrue(any("no aparece en la página" in motivo for motivo in motivos))
+
+        cita_pagina_incorrecta = cita.model_copy(update={"ubicacion": "Página 5"})
+        evidencia_pagina_incorrecta = {
+            **evidencia,
+            "dosis": dosis.model_copy(update={"citas": [cita_pagina_incorrecta]}),
+        }
+        completa, motivos = validar_evidencia_documental_exalt(
+            evidencia_pagina_incorrecta, self.hashes
+        )
+        self.assertFalse(completa)
+        self.assertTrue(any("página 5" in motivo for motivo in motivos))
+
+    def test_pdf_sin_texto_requiere_aprobacion_humana_del_hash_exacto(self) -> None:
+        evidencia = construir_evidencia_campos_exalt(
+            self.documento, EXALT_COMBINACIONES[0], self.hashes
+        )
+        escribir_pdf_temporal(
+            self.pdf_etiqueta,
+            ["" for _ in self.documento["paginas"]],
+            incluir_texto=False,
+        )
+        hash_pdf_sin_texto = hash_sha256(self.pdf_etiqueta)
+        hashes_sin_texto = {**self.hashes, EXALT_LABEL: hash_pdf_sin_texto}
+        evidencia_sin_texto = {
+            nombre: campo.model_copy(
+                update={
+                    "citas": [
+                        cita.model_copy(update={"sha256": hash_pdf_sin_texto})
+                        if cita.archivo == EXALT_LABEL
+                        else cita
+                        for cita in campo.citas
+                    ]
+                }
+            )
+            for nombre, campo in evidencia.items()
+        }
+
+        completa, motivos = validar_evidencia_documental_exalt(
+            evidencia_sin_texto, hashes_sin_texto
+        )
+        self.assertFalse(completa)
+        self.assertTrue(
+            any("no contiene texto extraíble" in motivo for motivo in motivos)
+        )
+
+        aprobacion = self.crear_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            hash_pdf_sin_texto,
+            ficha=self.crear_ficha_para_aprobacion(
+                "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+                self.pdf_etiqueta,
+            ),
+        )
+        ficha_aprobada = self.crear_ficha_para_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.pdf_etiqueta,
+        )
+        completa, motivos = validar_evidencia_documental_exalt(
+            evidencia_sin_texto,
+            hashes_sin_texto,
+            aprobacion=aprobacion,
+            ficha=ficha_aprobada,
+        )
+        self.assertTrue(completa, motivos)
+
+        aprobacion_otro_hash = aprobacion.model_copy(
+            update={"sha256_documento_revisado": "0" * 64}
+        )
+        completa, motivos = validar_evidencia_documental_exalt(
+            evidencia_sin_texto,
+            hashes_sin_texto,
+            aprobacion=aprobacion_otro_hash,
+            ficha=ficha_aprobada,
+        )
+        self.assertFalse(completa)
+        self.assertTrue(
+            any("no contiene texto extraíble" in motivo for motivo in motivos)
+        )
 
     def test_evidencia_completa_sin_aprobacion_humana_no_aprueba(self) -> None:
         evidencia = {
@@ -298,35 +633,227 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
         )
 
     def test_aprobacion_humana_valida_con_cita_y_hash_correctos(self) -> None:
-        evidencia = {
-            "etiqueta_oficial_verificada": EvidenciaCampo(
-                valor=True,
-                estado="respaldado_en_fuente",
-                citas=[
-                    CitaEvidencia(
-                        archivo=EXALT_LABEL,
-                        sha256=self.hashes[EXALT_LABEL],
-                        ubicacion="Página 1",
-                        fragmento="Documento ficticio de prueba",
-                        metodo_verificacion="extraccion_textual_pdf",
-                        alcance="Cita válida para la prueba positiva.",
-                    )
-                ],
-            )
-        }
-        aprobacion = RegistroAprobacionHumana(
-            aprobado_por="Dr. Carlos Flores",
-            fecha_aprobacion="2026-10-19",
-            sha256_documento_revisado="a" * 64,
+        evidencia = self.evidencia_aprobable()
+        ficha = self.crear_ficha_para_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.pdf_etiqueta,
+        )
+        aprobacion = self.crear_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.hashes[EXALT_LABEL],
+            ficha=ficha,
         )
         self.assertTrue(
             puede_aprobar_exalt(
                 evidencia,
                 True,
                 aprobacion=aprobacion,
-                sha256_documento_actual="a" * 64,
+                sha256_documento_actual=self.hashes[EXALT_LABEL],
+                ficha=ficha,
             )
         )
+
+    def test_firma_ed25519_alterada_invalida_aprobacion(self) -> None:
+        evidencia = self.evidencia_aprobable()
+        ficha = self.crear_ficha_para_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.pdf_etiqueta,
+        )
+        aprobacion = self.crear_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.hashes[EXALT_LABEL],
+            ficha=ficha,
+        ).model_copy(
+            update={"firma_ed25519": base64.b64encode(bytes([1]) * 64).decode()}
+        )
+
+        self.assertFalse(
+            puede_aprobar_ficha(
+                evidencia,
+                True,
+                aprobacion=aprobacion,
+                sha256_documento_actual=self.hashes[EXALT_LABEL],
+                ficha=ficha,
+            )
+        )
+
+    def test_falta_de_clave_publica_impide_aprobar(self) -> None:
+        evidencia = self.evidencia_aprobable()
+        ficha = self.crear_ficha_para_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.pdf_etiqueta,
+        )
+        aprobacion = self.crear_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.hashes[EXALT_LABEL],
+            ficha=ficha,
+        )
+
+        with patch.dict("os.environ", {REVIEWER_PUBLIC_KEYS_ENV: ""}):
+            self.assertFalse(
+                puede_aprobar_ficha(
+                    evidencia,
+                    True,
+                    aprobacion=aprobacion,
+                    sha256_documento_actual=self.hashes[EXALT_LABEL],
+                    ficha=ficha,
+                )
+            )
+
+    def test_registro_no_puede_reutilizar_firma_de_otra_ficha(self) -> None:
+        with tempfile.TemporaryDirectory() as directorio:
+            documento = Path(directorio) / "documento-ficticio.pdf"
+            documento.write_bytes(b"documento de prueba")
+            ficha = FichaFitosanitaria(
+                id_registro="FICH-TEST-ID-001",
+                cultivo="Limonero",
+                problema_fitosanitario="Diaphorina citri",
+                ingrediente_activo="spinetoram",
+                registro_cofepris="RSCO-TEST",
+                dosis=DosisEspecificacion(
+                    minima=400,
+                    maxima=600,
+                    unidad="mL/ha",
+                    texto_etiqueta="400 - 600",
+                ),
+                trazabilidad=TrazabilidadFuente(
+                    documento_o_url=str(documento),
+                    ubicacion_fuente="Documento ficticio de prueba",
+                    sha256=hash_sha256(documento),
+                ),
+            )
+            aprobacion = self.crear_aprobacion(
+                "FICH-TEST-ID-OTRA",
+                hash_sha256(documento),
+            )
+            (Path(directorio) / f"{ficha.id_registro}.json").write_text(
+                aprobacion.model_dump_json(),
+                encoding="utf-8",
+            )
+
+            valida, motivo = validar_aprobacion_humana(ficha, Path(directorio))
+
+        self.assertFalse(valida)
+        self.assertIn("identificador de ficha firmado", motivo)
+
+    def test_puede_aprobar_ficha_revalida_citas_aunque_bandera_sea_verdadera(
+        self,
+    ) -> None:
+        evidencia = self.evidencia_aprobable()
+        ficha = self.crear_ficha_para_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.pdf_etiqueta,
+        )
+        etiqueta = evidencia["etiqueta_fabricante_verificada"]
+        cita_falsa = etiqueta.citas[0].model_copy(
+            update={"fragmento": "Dosis 999 L/ha"}
+        )
+        evidencia["etiqueta_fabricante_verificada"] = etiqueta.model_copy(
+            update={"citas": [cita_falsa]}
+        )
+        aprobacion = self.crear_aprobacion(
+            "FICH-EXALT-LIMONERO-DIAPHORINA-001",
+            self.hashes[EXALT_LABEL],
+            ficha=ficha,
+        )
+
+        self.assertFalse(
+            puede_aprobar_ficha(
+                evidencia,
+                True,
+                aprobacion=aprobacion,
+                sha256_documento_actual=self.hashes[EXALT_LABEL],
+                ficha=ficha,
+            )
+        )
+
+    def test_cambiar_contenido_de_ficha_invalida_aprobacion_firmada(self) -> None:
+        with tempfile.TemporaryDirectory() as directorio:
+            documento = Path(directorio) / "documento-ficticio.pdf"
+            documento.write_bytes(b"documento de prueba")
+            ficha = self.crear_ficha_para_aprobacion(
+                "FICH-TEST-CONTENIDO-001",
+                documento,
+            )
+            aprobacion = self.crear_aprobacion(
+                ficha.id_registro,
+                hash_sha256(documento),
+                ficha=ficha,
+            )
+            (Path(directorio) / f"{ficha.id_registro}.json").write_text(
+                aprobacion.model_dump_json(),
+                encoding="utf-8",
+            )
+            cambios = {
+                "dosis": ficha.dosis.model_copy(update={"minima": 999}),
+                "cultivo": "Mango",
+                "producto_comercial": "Producto alterado",
+                "ingrediente_activo": "ingrediente alterado",
+                "is_dias": 99,
+            }
+
+            for campo, valor in cambios.items():
+                with self.subTest(campo=campo):
+                    ficha_modificada = ficha.model_copy(update={campo: valor})
+                    valida, motivo = validar_aprobacion_humana(
+                        ficha_modificada,
+                        Path(directorio),
+                    )
+                    self.assertFalse(valida)
+                    self.assertIn("hash de la ficha aprobada", motivo)
+
+    def test_alterar_revisor_o_fecha_invalida_firma(self) -> None:
+        with tempfile.TemporaryDirectory() as directorio:
+            documento = Path(directorio) / "documento-ficticio.pdf"
+            documento.write_bytes(b"documento de prueba")
+            ficha = self.crear_ficha_para_aprobacion(
+                "FICH-TEST-FIRMA-CAMPOS-001",
+                documento,
+            )
+            aprobacion = self.crear_aprobacion(
+                ficha.id_registro,
+                hash_sha256(documento),
+                ficha=ficha,
+            )
+            ruta = Path(directorio) / f"{ficha.id_registro}.json"
+            clave_publica = self.clave_privada_revisor.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw
+            )
+            configuracion_claves = json.dumps(
+                {
+                    "Dr. Carlos Flores": base64.b64encode(clave_publica).decode(
+                        "ascii"
+                    ),
+                    "Dr. Otra Persona": base64.b64encode(clave_publica).decode("ascii"),
+                }
+            )
+
+            with (
+                patch(
+                    "src.data_ingest.cargar_revisores_autorizados",
+                    return_value={"Dr. Carlos Flores", "Dr. Otra Persona"},
+                ),
+                patch.dict(
+                    "os.environ",
+                    {REVIEWER_PUBLIC_KEYS_ENV: configuracion_claves},
+                ),
+            ):
+                for campo, valor in (
+                    ("aprobado_por", "Dr. Otra Persona"),
+                    (
+                        "fecha_aprobacion",
+                        aprobacion.fecha_aprobacion + timedelta(days=1),
+                    ),
+                ):
+                    with self.subTest(campo=campo):
+                        alterada = aprobacion.model_copy(update={campo: valor})
+                        ruta.write_text(alterada.model_dump_json(), encoding="utf-8")
+                        valida, motivo = validar_aprobacion_humana(
+                            ficha,
+                            Path(directorio),
+                        )
+                        self.assertFalse(valida)
+                        self.assertIn("firma Ed25519", motivo)
 
     def test_aprobacion_humana_con_hash_incorrecto_se_invalida(self) -> None:
         with tempfile.TemporaryDirectory() as directorio:
@@ -352,10 +879,9 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
             )
             ruta = Path(directorio) / f"{ficha.id_registro}.json"
             ruta.write_text(
-                RegistroAprobacionHumana(
-                    aprobado_por="Dr. Carlos Flores",
-                    fecha_aprobacion="2026-10-19",
-                    sha256_documento_revisado="hash-ficticio",
+                self.crear_aprobacion(
+                    ficha.id_registro,
+                    "hash-ficticio",
                 ).model_dump_json(),
                 encoding="utf-8",
             )
@@ -388,10 +914,11 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
             )
             ruta = Path(directorio) / f"{ficha.id_registro}.json"
             ruta.write_text(
-                RegistroAprobacionHumana(
+                self.crear_aprobacion(
+                    ficha.id_registro,
+                    hash_sha256(documento),
                     aprobado_por="Revisor no autorizado",
-                    fecha_aprobacion="2026-10-19",
-                    sha256_documento_revisado=hash_sha256(documento),
+                    ficha=ficha,
                 ).model_dump_json(),
                 encoding="utf-8",
             )
@@ -499,22 +1026,20 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
             nombre: campo for nombre, campo in evidencia.items() if nombre != "dosis"
         }
         completa, motivos = validar_evidencia_documental_exalt(
-            evidencia_incompleta, self.paginas, self.hashes
+            evidencia_incompleta, self.hashes
         )
         self.assertFalse(completa)
         self.assertTrue(any("Faltan campos" in motivo for motivo in motivos))
 
         hashes_modificados = {**self.hashes, EXALT_LABEL: "0" * 64}
         completa, motivos = validar_evidencia_documental_exalt(
-            evidencia, self.paginas, hashes_modificados
+            evidencia, hashes_modificados
         )
         self.assertFalse(completa)
         self.assertTrue(any("cambió" in motivo for motivo in motivos))
 
         hashes_ausentes = {**self.hashes, COFEPRIS_EXALT_EVIDENCE: None}
-        completa, _ = validar_evidencia_documental_exalt(
-            evidencia, self.paginas, hashes_ausentes
-        )
+        completa, _ = validar_evidencia_documental_exalt(evidencia, hashes_ausentes)
         self.assertFalse(completa)
 
         evidencia_falsa = {
@@ -530,10 +1055,288 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
             ),
         }
         completa, motivos = validar_evidencia_documental_exalt(
-            evidencia_falsa, self.paginas, self.hashes
+            evidencia_falsa, self.hashes
         )
         self.assertFalse(completa)
         self.assertTrue(any("no aparece" in motivo for motivo in motivos))
+
+    def test_criterio_nuevo_aprueba_con_etiqueta_captura_y_aprobacion(self) -> None:
+        """Criterio 2026-11-23: con etiqueta fabricante, captura COFEPRIS y firma humana, pasa a aprobada."""
+        with tempfile.TemporaryDirectory() as directorio:
+            directorio_path = Path(directorio)
+            ruta_aprobaciones = directorio_path / "aprobaciones"
+            ruta_aprobaciones.mkdir(parents=True, exist_ok=True)
+
+            documento_pdf = self.pdf_etiqueta
+            hash_doc = self.hashes[EXALT_LABEL]
+
+            ficha = FichaFitosanitaria(
+                id_registro="FICH-EXALT-LIMONERO-DIAPHORINA-001",
+                cultivo="Limonero",
+                problema_fitosanitario="Diaphorina citri",
+                producto_comercial="Exalt",
+                ingrediente_activo="spinetoram",
+                registro_cofepris="RSCO-INAC-0103X-301-064-006",
+                dosis=DosisEspecificacion(
+                    minima=400.0,
+                    maxima=600.0,
+                    unidad="mL/ha",
+                    texto_etiqueta="400 - 600",
+                ),
+                is_dias=1,
+                texto_fragmento="Texto de prueba",
+                trazabilidad=TrazabilidadFuente(
+                    documento_o_url=str(documento_pdf),
+                    ubicacion_fuente="Página 4",
+                    sha256=hash_doc,
+                ),
+                evidencia_documental=construir_evidencia_campos_exalt(
+                    self.documento, EXALT_COMBINACIONES[0], self.hashes
+                ),
+            )
+
+            aprobacion = self.crear_aprobacion(
+                ficha.id_registro,
+                hash_doc,
+                ficha=ficha,
+            )
+            (ruta_aprobaciones / f"{ficha.id_registro}.json").write_text(
+                aprobacion.model_dump_json(),
+                encoding="utf-8",
+            )
+
+            with patch("src.data_ingest.DATA_APPROVALS", ruta_aprobaciones):
+                resultado = clasificar_y_exportar([ficha], directorio_path)
+
+            corpus = json.loads(
+                Path(resultado["ruta_motor_rag"]).read_text(encoding="utf-8")
+            )
+            vademecum = json.loads(
+                Path(resultado["ruta_vademecum"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(corpus), 1)
+            self.assertEqual(len(vademecum), 1)
+            self.assertEqual(corpus[0]["id"], ficha.id_registro)
+            self.assertEqual(vademecum[0]["id_registro"], ficha.id_registro)
+            self.assertTrue(vademecum[0]["revision_documental_aprobada"])
+            self.assertEqual(
+                vademecum[0]["estado_revision_documental"],
+                "APROBADO_CON_CRITERIO_NUEVO_2026_11_23",
+            )
+
+    def test_criterio_nuevo_sin_aprobacion_humana_queda_en_cuarentena(self) -> None:
+        """Sin aprobación humana en data/aprobaciones/, no entra a corpus_motor_rag.json."""
+        with tempfile.TemporaryDirectory() as directorio:
+            directorio_path = Path(directorio)
+            ruta_aprobaciones_vacia = directorio_path / "aprobaciones"
+            ruta_aprobaciones_vacia.mkdir(parents=True, exist_ok=True)
+
+            documento_pdf = self.pdf_etiqueta
+            hash_doc = self.hashes[EXALT_LABEL]
+
+            ficha = FichaFitosanitaria(
+                id_registro="FICH-EXALT-LIMONERO-DIAPHORINA-001",
+                cultivo="Limonero",
+                problema_fitosanitario="Diaphorina citri",
+                producto_comercial="Exalt",
+                ingrediente_activo="spinetoram",
+                registro_cofepris="RSCO-INAC-0103X-301-064-006",
+                dosis=DosisEspecificacion(
+                    minima=400.0,
+                    maxima=600.0,
+                    unidad="mL/ha",
+                    texto_etiqueta="400 - 600",
+                ),
+                is_dias=1,
+                texto_fragmento="Texto de prueba",
+                trazabilidad=TrazabilidadFuente(
+                    documento_o_url=str(documento_pdf),
+                    ubicacion_fuente="Página 4",
+                    sha256=hash_doc,
+                ),
+                evidencia_documental=construir_evidencia_campos_exalt(
+                    self.documento, EXALT_COMBINACIONES[0], self.hashes
+                ),
+            )
+
+            with patch("src.data_ingest.DATA_APPROVALS", ruta_aprobaciones_vacia):
+                resultado = clasificar_y_exportar([ficha], directorio_path)
+
+            corpus = json.loads(
+                Path(resultado["ruta_motor_rag"]).read_text(encoding="utf-8")
+            )
+            pendientes = json.loads(
+                Path(resultado["ruta_pendientes"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(corpus), 0)
+            self.assertEqual(len(pendientes), 1)
+            self.assertEqual(
+                pendientes[0]["estado"],
+                "PENDIENTE_REVISION",
+            )
+            self.assertFalse(pendientes[0]["ficha"]["revision_documental_aprobada"])
+
+    def test_criterio_nuevo_rechaza_por_etiqueta_o_cofepris_ausente(self) -> None:
+        """Rechaza aprobación si falta la etiqueta de fabricante o la consulta COFEPRIS."""
+        evidencia_sin_etiqueta = {
+            "consulta_cofepris_verificada": EvidenciaCampo(
+                valor=True,
+                estado="respaldado_en_fuente",
+                citas=[
+                    CitaEvidencia(
+                        archivo="Consulta_COFEPRIS.png",
+                        sha256="c" * 64,
+                        ubicacion="Detalle",
+                        fragmento="Registro válido",
+                        metodo_verificacion="inspeccion_visual_asistida_por_agente",
+                        alcance="Cofepris",
+                    )
+                ],
+            )
+        }
+        aprobacion = self.crear_aprobacion(
+            "FICH-TEST-CRITERIO",
+            "a" * 64,
+        )
+        self.assertFalse(
+            puede_aprobar_ficha(
+                evidencia_sin_etiqueta,
+                True,
+                aprobacion=aprobacion,
+                sha256_documento_actual="a" * 64,
+            )
+        )
+
+        evidencia_sin_citas_cofepris = {
+            "etiqueta_fabricante_verificada": EvidenciaCampo(
+                valor=True,
+                estado="respaldado_en_fuente",
+                citas=[
+                    CitaEvidencia(
+                        archivo="etiqueta.pdf",
+                        sha256="a" * 64,
+                        ubicacion="Página 1",
+                        fragmento="Dosis",
+                        metodo_verificacion="extraccion_textual_pdf",
+                        alcance="Etiqueta",
+                    )
+                ],
+            ),
+            "consulta_cofepris_verificada": EvidenciaCampo(
+                valor=True,
+                estado="respaldado_en_fuente",
+                citas=[],
+            ),
+        }
+        self.assertFalse(
+            puede_aprobar_ficha(
+                evidencia_sin_citas_cofepris,
+                True,
+                aprobacion=aprobacion,
+                sha256_documento_actual="a" * 64,
+            )
+        )
+
+    def test_criterio_nuevo_rechaza_por_hash_alterado_o_revisor_no_autorizado(
+        self,
+    ) -> None:
+        """Rechaza si el hash del documento no coincide o el revisor no está autorizado."""
+        evidencia = {
+            "etiqueta_fabricante_verificada": EvidenciaCampo(
+                valor=True,
+                estado="respaldado_en_fuente",
+                citas=[
+                    CitaEvidencia(
+                        archivo="etiqueta.pdf",
+                        sha256="a" * 64,
+                        ubicacion="Página 1",
+                        fragmento="Dosis",
+                        metodo_verificacion="extraccion_textual_pdf",
+                        alcance="Etiqueta",
+                    )
+                ],
+            )
+        }
+        aprobacion_hash_erroneo = self.crear_aprobacion(
+            "FICH-TEST-HASH-ERRONEO",
+            "hash-antiguo",
+        )
+        self.assertFalse(
+            puede_aprobar_ficha(
+                evidencia,
+                True,
+                aprobacion=aprobacion_hash_erroneo,
+                sha256_documento_actual="hash-actual",
+            )
+        )
+
+        aprobacion_revisor_invalido = self.crear_aprobacion(
+            "FICH-TEST-REVISOR-INVALIDO",
+            "a" * 64,
+            aprobado_por="Revisor Desconocido",
+        )
+        self.assertFalse(
+            puede_aprobar_ficha(
+                evidencia,
+                True,
+                aprobacion=aprobacion_revisor_invalido,
+                sha256_documento_actual="a" * 64,
+            )
+        )
+
+    def test_criterio_nuevo_aprueba_ficha_distinta_de_exalt(self) -> None:
+        """Comprueba que una ficha distinta de Exalt se aprueba si reúne las 3 condiciones."""
+        with tempfile.TemporaryDirectory() as directorio:
+            directorio_path = Path(directorio)
+            ruta_aprobaciones = directorio_path / "aprobaciones"
+            ruta_aprobaciones.mkdir(parents=True, exist_ok=True)
+
+            doc_pdf = directorio_path / "Entrust_SC_etiqueta.pdf"
+            doc_pdf.write_bytes(b"etiqueta fabricante entrust")
+            hash_doc = hash_sha256(doc_pdf)
+
+            ficha_otra = FichaFitosanitaria(
+                id_registro="FICH-ENTRUST-MANGO-TRIPS-001",
+                cultivo="Mango",
+                problema_fitosanitario="Frankliniella occidentalis",
+                producto_comercial="Entrust SC",
+                ingrediente_activo="spinosad",
+                registro_cofepris="RSCO-INAC-0101-341-064-023",
+                dosis=DosisEspecificacion(
+                    minima=7.5,
+                    maxima=12.5,
+                    unidad="mL/100L",
+                    texto_etiqueta="7.5 - 12.5 mL/100 L agua",
+                ),
+                is_dias=1,
+                texto_fragmento="Entrust SC para trips en mango",
+                trazabilidad=TrazabilidadFuente(
+                    documento_o_url=str(doc_pdf),
+                    ubicacion_fuente="Página 2",
+                    sha256=hash_doc,
+                ),
+                revision_documental_aprobada=True,
+            )
+
+            aprobacion = self.crear_aprobacion(
+                ficha_otra.id_registro,
+                hash_doc,
+                ficha=ficha_otra,
+            )
+            (ruta_aprobaciones / f"{ficha_otra.id_registro}.json").write_text(
+                aprobacion.model_dump_json(),
+                encoding="utf-8",
+            )
+
+            with patch("src.data_ingest.DATA_APPROVALS", ruta_aprobaciones):
+                resultado = clasificar_y_exportar([ficha_otra], directorio_path)
+
+            corpus = json.loads(
+                Path(resultado["ruta_motor_rag"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(corpus), 1)
+            self.assertEqual(corpus[0]["id"], ficha_otra.id_registro)
+            self.assertEqual(corpus[0]["producto_comercial"], "Entrust SC")
 
 
 if __name__ == "__main__":
