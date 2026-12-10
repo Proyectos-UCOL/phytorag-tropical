@@ -1616,6 +1616,7 @@ def puede_aprobar_ficha(
     tiene_cofepris_valido = (
         cofepris is not None
         and cofepris.valor is not None
+        and cofepris.valor is not False
         and cofepris.estado == "respaldado_en_fuente"
         and bool(cofepris.citas)
     )
@@ -1639,7 +1640,7 @@ def puede_aprobar_ficha(
         tuple[str | None, dict[int, str] | None, str | None],
     ] = {}
     hashes_etiqueta: set[str] = set()
-    tiene_cita_visual_cofepris = False
+    hashes_cofepris: set[str] = set()
     for campo in evidencia.values():
         for cita in campo.citas:
             valida, _, hash_local = _validar_cita_fuente(cita, aprobacion, cache, ficha)
@@ -1654,8 +1655,13 @@ def puede_aprobar_ficha(
         else:
             return False
     for cita in cofepris.citas:
-        if cita.metodo_verificacion == "inspeccion_visual_asistida_por_agente":
-            tiene_cita_visual_cofepris = True
+        if cita.metodo_verificacion in {
+            "inspeccion_visual_asistida_por_agente",
+            "extraccion_textual_html",
+        }:
+            valida, _, hash_local = _validar_cita_fuente(cita, aprobacion, cache, ficha)
+            if valida and hash_local is not None:
+                hashes_cofepris.add(hash_local)
         else:
             valida, _, _ = _validar_cita_fuente(cita, aprobacion, cache, ficha)
             if not valida:
@@ -1664,16 +1670,148 @@ def puede_aprobar_ficha(
     if (
         len(hashes_etiqueta) != 1
         or next(iter(hashes_etiqueta)) != sha256_documento_actual
-        or not tiene_cita_visual_cofepris
+        or not hashes_cofepris
         or not _aprobacion_humana_vinculada(aprobacion, sha256_documento_actual, ficha)
     ):
         return False
 
-    return all(
-        _valor_campo_respaldado_por_citas(nombre, evidencia[nombre])
-        for nombre in ("producto_comercial", "is_dias")
+    if any(
+        evidencia[nombre].valor is False
+        or evidencia[nombre].estado != "respaldado_en_fuente"
+        for nombre in ("etiqueta_fabricante_verificada", "etiqueta_oficial_verificada")
         if nombre in evidencia
-    )
+    ):
+        return False
+    limitacion = evidencia.get("limitacion_documental")
+    if limitacion is not None and limitacion.estado == "limitacion_critica":
+        return False
+
+    for cita in etiqueta.citas:
+        _, paginas, _ = _cargar_fuente_cita(cita, cache)
+        if paginas and any(
+            _contiene_fragmento_evidencia(pagina, "no es una etiqueta real")
+            for pagina in paginas.values()
+        ):
+            return False
+
+    if not ficha.texto_fragmento or not any(
+        paginas
+        and any(
+            _contiene_fragmento_evidencia(pagina, ficha.texto_fragmento)
+            for pagina in paginas.values()
+        )
+        for cita in etiqueta.citas
+        for _, paginas, _ in [_cargar_fuente_cita(cita, cache)]
+    ):
+        return False
+    # La certificación OMRI requiere un mecanismo de verificación independiente.
+    if ficha.aprobado_omri is not None:
+        return False
+
+    campos_texto = {
+        "producto_comercial": ficha.producto_comercial,
+        "ingrediente_activo": ficha.ingrediente_activo,
+        "registro_cofepris": ficha.registro_cofepris,
+        "cultivo": ficha.cultivo,
+        "problema_fitosanitario": ficha.problema_fitosanitario,
+        "unidad_dosis": ficha.dosis.unidad if ficha.dosis else None,
+    }
+    if ficha.dosis is None or ficha.is_dias is None:
+        return False
+    vigencia = evidencia.get("vigencia_registro")
+    if (
+        vigencia is None
+        or vigencia.estado != "respaldado_en_fuente"
+        or not isinstance(vigencia.valor, str)
+        or not any(
+            cita.metodo_verificacion
+            in {"inspeccion_visual_asistida_por_agente", "extraccion_textual_html"}
+            and cita.sha256 in hashes_cofepris
+            and _contiene_fragmento_evidencia(cita.fragmento, vigencia.valor)
+            for cita in vigencia.citas
+        )
+    ):
+        return False
+    try:
+        vence = datetime.strptime(vigencia.valor, "%d/%m/%Y").date()
+    except ValueError:
+        return False
+    if vence < date.today():
+        return False
+    for nombre, valor in campos_texto.items():
+        campo = evidencia.get(nombre)
+        if (
+            not isinstance(valor, str)
+            or not valor.strip()
+            or campo is None
+            or campo.estado != "respaldado_en_fuente"
+            or not isinstance(campo.valor, str)
+            or normalizar_fragmento_evidencia(campo.valor)
+            != normalizar_fragmento_evidencia(valor)
+            or not any(
+                cita.sha256 == sha256_documento_actual
+                and cita.metodo_verificacion == "extraccion_textual_pdf"
+                and _contiene_fragmento_evidencia(cita.fragmento, valor)
+                for cita in campo.citas
+            )
+        ):
+            return False
+        if nombre in {"registro_cofepris", "ingrediente_activo", "cultivo"} and not any(
+            cita.metodo_verificacion
+            in {"inspeccion_visual_asistida_por_agente", "extraccion_textual_html"}
+            and cita.sha256 in hashes_cofepris
+            and _contiene_fragmento_evidencia(cita.fragmento, valor)
+            for cita in campo.citas
+        ):
+            return False
+
+    dosis = evidencia.get("dosis")
+    intervalo = evidencia.get("is_dias")
+    if (
+        dosis is None
+        or dosis.estado != "respaldado_en_fuente"
+        or not isinstance(dosis.valor, str)
+        or normalizar_fragmento_evidencia(dosis.valor)
+        != normalizar_fragmento_evidencia(ficha.dosis.texto_etiqueta)
+        or intervalo is None
+        or intervalo.estado != "respaldado_en_fuente"
+        or type(intervalo.valor) is not int
+        or intervalo.valor != ficha.is_dias
+    ):
+        return False
+    cifras = re.findall(r"\d+(?:[.,]\d+)?", dosis.valor)
+    if {float(cifra.replace(",", ".")) for cifra in cifras} != {
+        numero
+        for numero in (ficha.dosis.minima, ficha.dosis.maxima)
+        if numero is not None
+    }:
+        return False
+    for campo, valor in ((dosis, dosis.valor), (intervalo, f"{ficha.is_dias}")):
+        if not any(
+            cita.sha256 == sha256_documento_actual
+            and cita.metodo_verificacion == "extraccion_textual_pdf"
+            and _contiene_fragmento_evidencia(cita.fragmento, valor)
+            for cita in campo.citas
+        ):
+            return False
+    if ficha.periodo_reingreso_horas is not None:
+        reingreso = evidencia.get("periodo_reingreso_horas")
+        if (
+            reingreso is None
+            or reingreso.estado != "respaldado_en_fuente"
+            or type(reingreso.valor) is not int
+            or reingreso.valor != ficha.periodo_reingreso_horas
+            or not any(
+                cita.sha256 == sha256_documento_actual
+                and cita.metodo_verificacion == "extraccion_textual_pdf"
+                and _contiene_fragmento_evidencia(
+                    cita.fragmento, f"{ficha.periodo_reingreso_horas} hora"
+                )
+                for cita in reingreso.citas
+            )
+        ):
+            return False
+    return _valor_campo_respaldado_por_citas("is_dias", intervalo)
 
 
 def puede_aprobar_exalt(
@@ -2241,6 +2379,23 @@ def crear_ficha_exalt_validada(ruta_json: Path) -> FichaFitosanitaria:
     return crear_fichas_exalt_validadas(ruta_json)[0]
 
 
+def cargar_fichas_candidatas(ruta: Path) -> list[FichaFitosanitaria]:
+    """Carga una lista JSON de fichas candidatas y rechaza identificadores duplicados."""
+    with ruta.open(encoding="utf-8") as archivo:
+        datos = json.load(archivo)
+    if not isinstance(datos, list):
+        raise TypeError(f"{ruta}: se esperaba una lista JSON de fichas")
+    fichas = [FichaFitosanitaria.model_validate(dato) for dato in datos]
+    identificadores: set[str] = set()
+    for ficha in fichas:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", ficha.id_registro):
+            raise ValueError(f"Identificador de ficha inválido: {ficha.id_registro!r}")
+        if ficha.id_registro in identificadores:
+            raise ValueError(f"Identificador de ficha duplicado: {ficha.id_registro}")
+        identificadores.add(ficha.id_registro)
+    return fichas
+
+
 def clasificar_y_exportar(
     fichas: list[FichaFitosanitaria],
     directorio_salida: Path | None = None,
@@ -2265,71 +2420,40 @@ def clasificar_y_exportar(
     }
     fichas_clasificadas: list[FichaFitosanitaria] = []
     for ficha in fichas:
-        if ficha.id_registro.startswith("FICH-EXALT-"):
-            aprobacion_humana, _ = _validar_aprobacion_humana(ficha)
-            evidencia_completa, motivos_evidencia = validar_evidencia_documental_exalt(
-                ficha.evidencia_documental,
-                hashes_actuales,
-                aprobacion=aprobacion_humana,
-                ficha=ficha,
+        aprobacion_humana, motivo_aprobacion = _validar_aprobacion_humana(ficha)
+        if aprobacion_humana is not None and puede_aprobar_ficha(
+            ficha.evidencia_documental,
+            True,
+            aprobacion_humana,
+            aprobacion_humana.sha256_documento_revisado,
+            ficha,
+        ):
+            ficha = ficha.model_copy(
+                update={
+                    "revision_documental_aprobada": True,
+                    "estado_revision_documental": "APROBADO_CON_CRITERIO_NUEVO_2026_11_23",
+                }
             )
-            aprobada_humana = aprobacion_humana is not None
-            if evidencia_completa and aprobada_humana:
-                estado = "APROBADO_CON_CRITERIO_NUEVO_2026_11_23"
-                ficha = ficha.model_copy(
-                    update={
-                        "revision_documental_aprobada": True,
-                        "estado_revision_documental": estado,
-                        "observaciones": (
-                            (ficha.observaciones or "")
-                            + " Ficha aprobada bajo el nuevo criterio: etiqueta del fabricante cotejada con COFEPRIS y firma humana."
-                        ).strip(),
-                    }
-                )
-            else:
-                estado = (
-                    "REVISADO_POR_AGENTE_PENDIENTE_APROBACION_HUMANA"
-                    if evidencia_completa
-                    else "EVIDENCIA_INCOMPLETA_O_FUENTE_CAMBIADA"
-                )
-                nota_estado = (
-                    "Etiqueta del fabricante y consulta COFEPRIS cotejadas exitosamente. "
-                    + (
-                        "Pendiente de registro de aprobación humana formal."
-                        if evidencia_completa
-                        else "La revisión asistida quedó invalidada: "
-                        + " ".join(motivos_evidencia)
-                    )
-                )
-                ficha = ficha.model_copy(
-                    update={
-                        "revision_documental_aprobada": False,
-                        "estado_revision_documental": estado,
-                        "observaciones": (
-                            (ficha.observaciones or "") + " " + nota_estado
-                        ).strip(),
-                    }
-                )
         else:
-            # Validación y aprobación general para cualquier producto distinto de Exalt
-            aprobada_humana, motivo_aprobacion = validar_aprobacion_humana(ficha)
-            if aprobada_humana and ficha.revision_documental_aprobada:
-                ficha = ficha.model_copy(
-                    update={
-                        "revision_documental_aprobada": True,
-                        "estado_revision_documental": "APROBADO_CON_CRITERIO_NUEVO_2026_11_23",
-                    }
-                )
-            else:
-                ficha = ficha.model_copy(
-                    update={
-                        "revision_documental_aprobada": False,
-                        "estado_revision_documental": "PENDIENTE_APROBACION_HUMANA",
-                        "observaciones": (
-                            (ficha.observaciones or "") + " " + motivo_aprobacion
-                        ).strip(),
-                    }
-                )
+            ficha = ficha.model_copy(
+                update={
+                    "revision_documental_aprobada": False,
+                    "estado_revision_documental": (
+                        "PENDIENTE_APROBACION_HUMANA"
+                        if aprobacion_humana is None
+                        else "EVIDENCIA_INCOMPLETA_O_FUENTE_CAMBIADA"
+                    ),
+                    "observaciones": (
+                        (ficha.observaciones or "")
+                        + " "
+                        + (
+                            motivo_aprobacion
+                            if aprobacion_humana is None
+                            else "La evidencia documental no cumple el criterio de aprobación."
+                        )
+                    ).strip(),
+                }
+            )
         fichas_clasificadas.append(ficha)
 
     validadas = [f for f in fichas_clasificadas if f.esta_completa_para_recomendacion()]
@@ -2339,6 +2463,9 @@ def clasificar_y_exportar(
     candidatos_exalt = [
         f for f in fichas_clasificadas if f.id_registro.startswith("FICH-EXALT-")
     ]
+    exalt_aprobado = bool(candidatos_exalt) and all(
+        ficha.revision_documental_aprobada for ficha in candidatos_exalt
+    )
 
     # 1. Corpus oficial para recomendación (SOLO fichas completas y verificadas)
     datos_validados = [f.model_dump() for f in validadas]
@@ -2404,7 +2531,7 @@ def clasificar_y_exportar(
         "tipo_revision": "documental_asistida_por_agente",
         "revisor": EXALT_AGENT_REVIEWER,
         "es_revisor_humano": False,
-        "aprobacion_humana": False,
+        "aprobacion_humana": exalt_aprobado,
         "fecha_revision": EXALT_AGENT_REVIEWED_AT,
         "metodo": (
             "Extracción textual de páginas PDF con pypdf y cotejo directo de la "
@@ -2418,8 +2545,9 @@ def clasificar_y_exportar(
             "usos listados y vigencia 19/06/2028; no muestra dosis, plagas por cultivo "
             "ni fecha de consulta."
         ),
-        "resultado": "PENDIENTE",
-        "revision_asistida_completa": all(
+        "resultado": "APROBADO" if exalt_aprobado else "PENDIENTE",
+        "revision_asistida_completa": bool(candidatos_exalt)
+        and all(
             ficha.estado_revision_documental
             in {
                 "REVISADO_POR_AGENTE_PENDIENTE_ETIQUETA_OFICIAL",
@@ -2428,15 +2556,20 @@ def clasificar_y_exportar(
             }
             for ficha in candidatos_exalt
         ),
-        "etiqueta_oficial_verificada": all(
-            ficha.evidencia_documental["etiqueta_oficial_verificada"].valor is True
+        "etiqueta_oficial_verificada": bool(candidatos_exalt)
+        and all(
+            ficha.evidencia_documental.get("etiqueta_oficial_verificada") is not None
+            and ficha.evidencia_documental["etiqueta_oficial_verificada"].valor is True
             for ficha in candidatos_exalt
         ),
-        "aprobacion_corpus_elegible": bool(candidatos_exalt)
-        and all(ficha.revision_documental_aprobada for ficha in candidatos_exalt),
+        "aprobacion_corpus_elegible": exalt_aprobado,
         "motivo_bloqueo": (
-            "Criterio de evidencia (2026-11-23): requiere etiqueta de fabricante, consulta COFEPRIS "
-            "y registro de aprobación humana formal en data/aprobaciones/<id_registro>.json."
+            None
+            if exalt_aprobado
+            else (
+                "Criterio de evidencia (2026-11-23): requiere etiqueta de fabricante, consulta COFEPRIS "
+                "y registro de aprobación humana formal en data/aprobaciones/<id_registro>.json."
+            )
         ),
         "fichas": [
             {
@@ -2703,8 +2836,17 @@ def crear_manifiesto_y_paquete() -> Path:
 # ==============================================================================
 
 if __name__ == "__main__":
+    import argparse
     import contextlib
     import sys
+
+    parser = argparse.ArgumentParser(description="Procesa fichas fitosanitarias.")
+    parser.add_argument(
+        "--candidatas",
+        type=Path,
+        help="Archivo JSON con la lista completa de fichas candidatas a procesar",
+    )
+    args = parser.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
         with contextlib.suppress(AttributeError, ValueError):
@@ -2712,6 +2854,14 @@ if __name__ == "__main__":
 
     # Evita que una ejecución fallida deje fichas previamente aprobadas indexables.
     clasificar_y_exportar([])
+    if args.candidatas is not None:
+        resultado = clasificar_y_exportar(cargar_fichas_candidatas(args.candidatas))
+        print(
+            f"[RESULTADO] {resultado['total_procesadas']} fichas procesadas; "
+            f"{resultado['total_validadas_rag']} aprobadas; "
+            f"{resultado['total_pendientes_revision']} en cuarentena."
+        )
+        sys.exit(0)
     print("[DATA LEAD] Procesando documento primario oficial de SENASICA...")
 
     # 1. Localizar y asegurar documento en data/raw/

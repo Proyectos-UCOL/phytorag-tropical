@@ -20,6 +20,7 @@ from src.data_ingest import (
     EXALT_COMBINACIONES,
     EXALT_CORTEVA_TECHNICAL_SHEET_SHA256,
     EXALT_LABEL,
+    EXALT_REVIEW_REPORT,
     REVIEWER_PUBLIC_KEYS_ENV,
     CitaEvidencia,
     DosisEspecificacion,
@@ -28,6 +29,7 @@ from src.data_ingest import (
     RegistroAprobacionHumana,
     TrazabilidadFuente,
     asegurar_fuente_publica,
+    cargar_fichas_candidatas,
     clasificar_y_exportar,
     construir_evidencia_campos_exalt,
     construir_informe_busqueda_documental_exalt,
@@ -643,7 +645,7 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
             self.hashes[EXALT_LABEL],
             ficha=ficha,
         )
-        self.assertTrue(
+        self.assertFalse(
             puede_aprobar_exalt(
                 evidencia,
                 True,
@@ -1060,8 +1062,8 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
         self.assertFalse(completa)
         self.assertTrue(any("no aparece" in motivo for motivo in motivos))
 
-    def test_criterio_nuevo_aprueba_con_etiqueta_captura_y_aprobacion(self) -> None:
-        """Criterio 2026-11-23: con etiqueta fabricante, captura COFEPRIS y firma humana, pasa a aprobada."""
+    def test_etiqueta_ilustrativa_firmada_permanece_en_cuarentena(self) -> None:
+        """Una firma no convierte una etiqueta ilustrativa en evidencia suficiente."""
         with tempfile.TemporaryDirectory() as directorio:
             directorio_path = Path(directorio)
             ruta_aprobaciones = directorio_path / "aprobaciones"
@@ -1114,15 +1116,8 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
             vademecum = json.loads(
                 Path(resultado["ruta_vademecum"]).read_text(encoding="utf-8")
             )
-            self.assertEqual(len(corpus), 1)
-            self.assertEqual(len(vademecum), 1)
-            self.assertEqual(corpus[0]["id"], ficha.id_registro)
-            self.assertEqual(vademecum[0]["id_registro"], ficha.id_registro)
-            self.assertTrue(vademecum[0]["revision_documental_aprobada"])
-            self.assertEqual(
-                vademecum[0]["estado_revision_documental"],
-                "APROBADO_CON_CRITERIO_NUEVO_2026_11_23",
-            )
+            self.assertEqual(corpus, [])
+            self.assertEqual(vademecum, [])
 
     def test_criterio_nuevo_sin_aprobacion_humana_queda_en_cuarentena(self) -> None:
         """Sin aprobación humana en data/aprobaciones/, no entra a corpus_motor_rag.json."""
@@ -1284,8 +1279,10 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
             )
         )
 
-    def test_criterio_nuevo_aprueba_ficha_distinta_de_exalt(self) -> None:
-        """Comprueba que una ficha distinta de Exalt se aprueba si reúne las 3 condiciones."""
+    def test_ficha_distinta_de_exalt_sin_evidencia_permanece_en_cuarentena(
+        self,
+    ) -> None:
+        """Una firma no sustituye la etiqueta y la consulta de COFEPRIS."""
         with tempfile.TemporaryDirectory() as directorio:
             directorio_path = Path(directorio)
             ruta_aprobaciones = directorio_path / "aprobaciones"
@@ -1334,9 +1331,226 @@ class EvidenciaDocumentalExaltTests(unittest.TestCase):
             corpus = json.loads(
                 Path(resultado["ruta_motor_rag"]).read_text(encoding="utf-8")
             )
-            self.assertEqual(len(corpus), 1)
-            self.assertEqual(corpus[0]["id"], ficha_otra.id_registro)
-            self.assertEqual(corpus[0]["producto_comercial"], "Entrust SC")
+            self.assertEqual(corpus, [])
+
+    def test_exportacion_exige_evidencia_coincidente_y_firma(self) -> None:
+        """Coteja campos, fuentes y firma en la ruta real de exportación."""
+        with tempfile.TemporaryDirectory() as directorio:
+            raiz = Path(directorio)
+            aprobaciones = raiz / "aprobaciones"
+            aprobaciones.mkdir()
+            etiqueta = raiz / "etiqueta.pdf"
+            captura = raiz / "consulta.png"
+            texto = (
+                "Producto Prueba Ingrediente Prueba RSCO-PRUEBA-001 "
+                "Cultivo Prueba Plaga Prueba 100 - 200 mL/ha 1 día "
+                "Vigencia 31/12/2099"
+            )
+            escribir_pdf_temporal(etiqueta, [texto])
+            captura.write_bytes(b"captura sintetica")
+            hash_etiqueta = hash_sha256(etiqueta)
+            hash_captura = hash_sha256(captura)
+            cita_pdf = CitaEvidencia(
+                archivo=etiqueta.name,
+                sha256=hash_etiqueta,
+                ubicacion="Página 1",
+                fragmento=texto,
+                metodo_verificacion="extraccion_textual_pdf",
+                alcance="Etiqueta sintética",
+            )
+            cita_cofepris = CitaEvidencia(
+                archivo=captura.name,
+                sha256=hash_captura,
+                ubicacion="Detalle",
+                fragmento=texto,
+                metodo_verificacion="inspeccion_visual_asistida_por_agente",
+                alcance="Consulta sintética",
+                no_verificado_por_ocr=True,
+            )
+
+            def campo(
+                valor: str | int | bool, citas: list[CitaEvidencia]
+            ) -> EvidenciaCampo:
+                return EvidenciaCampo(
+                    valor=valor, estado="respaldado_en_fuente", citas=citas
+                )
+
+            evidencia = {
+                "etiqueta_fabricante_verificada": campo(True, [cita_pdf]),
+                "consulta_cofepris_verificada": campo(True, [cita_cofepris]),
+                "producto_comercial": campo("Producto Prueba", [cita_pdf]),
+                "ingrediente_activo": campo(
+                    "Ingrediente Prueba", [cita_pdf, cita_cofepris]
+                ),
+                "registro_cofepris": campo(
+                    "RSCO-PRUEBA-001", [cita_pdf, cita_cofepris]
+                ),
+                "cultivo": campo("Cultivo Prueba", [cita_pdf, cita_cofepris]),
+                "problema_fitosanitario": campo("Plaga Prueba", [cita_pdf]),
+                "dosis": campo("100 - 200", [cita_pdf]),
+                "unidad_dosis": campo("mL/ha", [cita_pdf]),
+                "is_dias": campo(1, [cita_pdf]),
+                "vigencia_registro": campo("31/12/2099", [cita_cofepris]),
+            }
+            ficha = FichaFitosanitaria(
+                id_registro="FICH-PRUEBA-001",
+                cultivo="Cultivo Prueba",
+                problema_fitosanitario="Plaga Prueba",
+                producto_comercial="Producto Prueba",
+                ingrediente_activo="Ingrediente Prueba",
+                registro_cofepris="RSCO-PRUEBA-001",
+                dosis=DosisEspecificacion(
+                    minima=100, maxima=200, unidad="mL/ha", texto_etiqueta="100 - 200"
+                ),
+                is_dias=1,
+                texto_fragmento=texto,
+                trazabilidad=TrazabilidadFuente(
+                    documento_o_url=str(etiqueta),
+                    ubicacion_fuente="Página 1",
+                    sha256=hash_etiqueta,
+                ),
+                evidencia_documental=evidencia,
+            )
+
+            def exportar(candidata: FichaFitosanitaria) -> list:
+                aprobacion = self.crear_aprobacion(
+                    candidata.id_registro, hash_etiqueta, ficha=candidata
+                )
+                (aprobaciones / f"{candidata.id_registro}.json").write_text(
+                    aprobacion.model_dump_json(), encoding="utf-8"
+                )
+                with (
+                    patch("src.data_ingest.DATA_APPROVALS", aprobaciones),
+                    patch("src.data_ingest.DATA_RAW", raiz),
+                    patch("src.data_ingest.DATA_EVIDENCE", raiz),
+                ):
+                    resultado = clasificar_y_exportar([candidata], raiz / "salida")
+                return json.loads(Path(resultado["ruta_motor_rag"]).read_text())
+
+            self.assertEqual(len(exportar(ficha)), 1)
+            archivo_candidatas = raiz / "candidatas.json"
+            archivo_candidatas.write_text(
+                json.dumps([ficha.model_dump(mode="json")]), encoding="utf-8"
+            )
+            fichas_cargadas = cargar_fichas_candidatas(archivo_candidatas)
+            self.assertEqual(len(exportar(fichas_cargadas[0])), 1)
+            for datos in (
+                [ficha.model_dump(mode="json")] * 2,
+                [ficha.model_copy(update={"id_registro": "../otra"}).model_dump()],
+                {},
+            ):
+                archivo_candidatas.write_text(json.dumps(datos), encoding="utf-8")
+                with (
+                    self.subTest(datos=datos),
+                    self.assertRaises((TypeError, ValueError)),
+                ):
+                    cargar_fichas_candidatas(archivo_candidatas)
+            ficha_exalt = ficha.model_copy(
+                update={"id_registro": "FICH-EXALT-PRUEBA-001"}
+            )
+            self.assertEqual(len(exportar(ficha_exalt)), 1)
+            informe = json.loads(
+                (raiz / "salida" / EXALT_REVIEW_REPORT).read_text(encoding="utf-8")
+            )
+            self.assertEqual(informe["resultado"], "APROBADO")
+            self.assertTrue(informe["aprobacion_humana"])
+            self.assertIsNone(informe["motivo_bloqueo"])
+            consulta_html = raiz / "consulta.html"
+            consulta_html.write_text(texto, encoding="utf-8")
+            cita_html = cita_cofepris.model_copy(
+                update={
+                    "archivo": consulta_html.name,
+                    "sha256": hash_sha256(consulta_html),
+                    "metodo_verificacion": "extraccion_textual_html",
+                    "no_verificado_por_ocr": False,
+                }
+            )
+            ficha_html = ficha.model_copy(
+                update={
+                    "evidencia_documental": {
+                        nombre: valor.model_copy(
+                            update={
+                                "citas": [
+                                    cita_html if cita == cita_cofepris else cita
+                                    for cita in valor.citas
+                                ]
+                            }
+                        )
+                        for nombre, valor in evidencia.items()
+                    }
+                }
+            )
+            self.assertEqual(len(exportar(ficha_html)), 1)
+            for cambios in (
+                {"texto_fragmento": texto + " dosis adicional 999"},
+                {"aprobado_omri": True},
+                {"periodo_reingreso_horas": 12},
+            ):
+                with self.subTest(cambios=cambios):
+                    self.assertEqual(exportar(ficha.model_copy(update=cambios)), [])
+            sin_captura = ficha.model_copy(
+                update={
+                    "evidencia_documental": {
+                        nombre: valor.model_copy(
+                            update={
+                                "citas": [
+                                    cita
+                                    for cita in valor.citas
+                                    if cita.metodo_verificacion
+                                    != "inspeccion_visual_asistida_por_agente"
+                                ]
+                            }
+                        )
+                        for nombre, valor in evidencia.items()
+                        if nombre != "consulta_cofepris_verificada"
+                    }
+                }
+            )
+            self.assertEqual(exportar(sin_captura), [])
+            dosis_distinta = ficha.model_copy(
+                update={
+                    "dosis": DosisEspecificacion(
+                        minima=900, maxima=900, unidad="mL/ha", texto_etiqueta="900"
+                    )
+                }
+            )
+            self.assertEqual(exportar(dosis_distinta), [])
+            self.assertEqual(exportar(ficha.model_copy(update={"is_dias": None})), [])
+            etiqueta_no_verificada = ficha.model_copy(
+                update={
+                    "evidencia_documental": {
+                        **evidencia,
+                        "etiqueta_fabricante_verificada": campo(False, [cita_pdf]),
+                    }
+                }
+            )
+            self.assertEqual(exportar(etiqueta_no_verificada), [])
+            cultivo_discrepante = ficha.model_copy(update={"cultivo": "Otro cultivo"})
+            self.assertEqual(exportar(cultivo_discrepante), [])
+            sin_vigencia = ficha.model_copy(
+                update={
+                    "evidencia_documental": {
+                        nombre: valor
+                        for nombre, valor in evidencia.items()
+                        if nombre != "vigencia_registro"
+                    }
+                }
+            )
+            self.assertEqual(exportar(sin_vigencia), [])
+            cita_vencida = cita_cofepris.model_copy(
+                update={"fragmento": texto + " Vigencia 01/01/2000"}
+            )
+            registro_vencido = ficha.model_copy(
+                update={
+                    "evidencia_documental": {
+                        **evidencia,
+                        "vigencia_registro": campo("01/01/2000", [cita_vencida]),
+                    }
+                }
+            )
+            self.assertEqual(exportar(registro_vencido), [])
+            captura.write_bytes(b"captura modificada")
+            self.assertEqual(exportar(ficha), [])
 
 
 if __name__ == "__main__":
